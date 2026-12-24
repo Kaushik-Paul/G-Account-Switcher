@@ -87,6 +87,8 @@ describe("findMatchingDomain", () => {
 		["https://meet.google.com/", "meet.google.com"],
 		["https://www.youtube.com/watch?v=abc", "www.youtube.com"],
 		["https://studio.youtube.com/channel/x", "studio.youtube.com"],
+		["https://one.google.com/", "one.google.com"],
+		["https://one.google.com/u/1/storage", "one.google.com"],
 		["https://search.google.com/search-console?x=1", "search.google.com"],
 	];
 	for (const [url, key] of cases) {

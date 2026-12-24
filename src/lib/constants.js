@@ -53,6 +53,7 @@ export const GOOGLE_DOMAINS = [
 
 	// Admin & Account
 	{ host: "myaccount.google.com", type: "path", pathPrefix: "" },
+	{ host: "one.google.com", type: "path", pathPrefix: "" },
 	{ host: "admin.google.com", type: "path", pathPrefix: "" },
 	{ host: "notifications.google.com", type: "path", pathPrefix: "" },
 
@@ -176,15 +177,26 @@ export function getSiteKey(domain) {
 }
 
 /**
+ * Supported redirection modes.
+ */
+export const MODES = {
+	PROACTIVE: "proactive",
+	PASSIVE: "passive",
+	DEFAULT_ONLY: "default-only",
+};
+
+/**
  * Default storage values.
  */
 export const STORAGE_DEFAULTS = {
 	enabled: true,
-	mode: "proactive", // 'proactive' or 'passive'
+	mode: MODES.PROACTIVE, // 'proactive', 'passive', or 'default-only'
 	defaultAccount: 0,
+	defaultAccountEmail: "",
 	globalAccountEnabled: false, // Global default is OFF by default (per-site first)
 	accounts: [], // [{ index: 0, email: '', label: '' }, ...]
 	siteSettings: {}, // { 'www.youtube.com': 2, 'mail.google.com': 0, ... }
+	siteAccountEmails: {}, // { 'www.youtube.com': 'user@example.com', ... }
 };
 
 /**
@@ -194,9 +206,11 @@ export const STORAGE_KEYS = {
 	ENABLED: "enabled",
 	MODE: "mode",
 	DEFAULT_ACCOUNT: "defaultAccount",
+	DEFAULT_ACCOUNT_EMAIL: "defaultAccountEmail",
 	GLOBAL_ACCOUNT_ENABLED: "globalAccountEnabled",
 	ACCOUNTS: "accounts",
 	SITE_SETTINGS: "siteSettings",
+	SITE_ACCOUNT_EMAILS: "siteAccountEmails",
 };
 
 /**
