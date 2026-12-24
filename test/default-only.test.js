@@ -1,0 +1,571 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { MODES, SITE_DISABLED } from "../src/lib/constants.js";
+import {
+	getTabOverrideStatus,
+	handleDefaultOnlyNavigation,
+	isAuthFlowHost,
+	isExplicitAccountSwitchUrl,
+	resetTabOverride,
+	resolveDefaultOnlyDomain,
+	restoreDefaultOnlyTabStates,
+} from "../src/lib/default-only.js";
+import {
+	_resetForTests,
+	cleanupTabState,
+	clearTabState,
+	getTabSiteContext,
+	loadTabState,
+} from "../src/lib/tab-state.js";
+import { installChrome, uninstallChrome } from "./helpers/chrome-mock.js";
+
+const ACCOUNTS = [
+	{ index: 0, email: "account-a@example.com", name: "Account A" },
+	{ index: 1, email: "account-b@example.com", name: "Account B" },
+];
+
+function makeSettings(overrides = {}) {
+	return {
+		enabled: true,
+		mode: MODES.DEFAULT_ONLY,
+		defaultAccount: 1,
+		defaultAccountEmail: "account-b@example.com",
+		globalAccountEnabled: false,
+		accounts: ACCOUNTS,
+		siteSettings: {
+			"www.youtube.com": 1,
+			"one.google.com": 1,
+			"mail.google.com": 1,
+			"drive.google.com": 0,
+			"calendar.google.com": 1,
+			"gemini.google.com": 1,
+		},
+		siteAccountEmails: {
+			"www.youtube.com": "account-b@example.com",
+			"one.google.com": "account-b@example.com",
+			"mail.google.com": "account-b@example.com",
+			"drive.google.com": "account-a@example.com",
+			"calendar.google.com": "account-b@example.com",
+			"gemini.google.com": "account-b@example.com",
+		},
+		...overrides,
+	};
+}
+
+const originalLog = console.log;
+let mock;
+
+beforeEach(() => {
+	_resetForTests();
+	mock = installChrome();
+	console.log = () => {};
+});
+
+afterEach(() => {
+	console.log = originalLog;
+	uninstallChrome();
+});
+
+function restartWorker() {
+	_resetForTests();
+}
+
+describe("Default Only helpers", () => {
+	it("recognises Google auth-flow hosts", () => {
+		assert.equal(isAuthFlowHost("accounts.google.com"), true);
+		assert.equal(isAuthFlowHost("accounts.youtube.com"), true);
+		assert.equal(isAuthFlowHost("www.youtube.com"), false);
+		assert.equal(isAuthFlowHost("example.com"), false);
+	});
+
+	it("resolves gmail.com alias and bare roots for path-prefixed services", () => {
+		const gmail = resolveDefaultOnlyDomain("https://gmail.com/");
+		assert.equal(gmail.domain.host, "mail.google.com");
+		assert.equal(gmail.isGmailAlias, true);
+
+		const mailRoot = resolveDefaultOnlyDomain("https://mail.google.com/");
+		assert.equal(mailRoot.domain.host, "mail.google.com");
+		assert.equal(mailRoot.isBareRoot, true);
+
+		const driveRoot = resolveDefaultOnlyDomain("https://drive.google.com/");
+		assert.equal(driveRoot.domain.host, "drive.google.com");
+		assert.equal(driveRoot.isBareRoot, true);
+
+		const oneRoot = resolveDefaultOnlyDomain("https://one.google.com/");
+		assert.equal(oneRoot.domain.host, "one.google.com");
+		assert.equal(oneRoot.isBareRoot, false);
+	});
+
+	it("identifies explicit account URLs and YouTube switcher endpoints", () => {
+		const yt = resolveDefaultOnlyDomain("https://www.youtube.com/").domain;
+		const mail = resolveDefaultOnlyDomain(
+			"https://mail.google.com/mail/",
+		).domain;
+
+		assert.equal(
+			isExplicitAccountSwitchUrl("https://www.youtube.com/?authuser=0", yt)
+				.explicit,
+			true,
+		);
+		assert.equal(
+			isExplicitAccountSwitchUrl(
+				"https://www.youtube.com/signin?action_handle_signin=true&authuser=0&next=%2F",
+				yt,
+			).reason,
+			"service-auth-switch",
+		);
+		assert.equal(
+			isExplicitAccountSwitchUrl(
+				"https://www.youtube.com/signin?action_handle_signin=true&pageid=12345&next=%2F",
+				yt,
+			).explicit,
+			true,
+		);
+		assert.equal(
+			isExplicitAccountSwitchUrl("https://www.youtube.com/watch?v=abc", yt)
+				.explicit,
+			false,
+		);
+		assert.equal(
+			isExplicitAccountSwitchUrl(
+				"https://mail.google.com/mail/u/0/#inbox",
+				mail,
+			).accountNum,
+			0,
+		);
+	});
+});
+
+describe("Default Only — initial navigation and loop prevention", () => {
+	it("redirects fresh YouTube tab and video links to preferred Account B without looping", async () => {
+		const settings = makeSettings();
+
+		// Fresh YouTube homepage
+		const r1 = await handleDefaultOnlyNavigation(
+			1,
+			"https://www.youtube.com/",
+			settings,
+		);
+		assert.equal(r1.action, "redirected");
+		assert.equal(mock.tabUpdates[0].url, "https://www.youtube.com/?authuser=1");
+
+		// Extension's own redirect lands with authuser=1
+		const r2 = await handleDefaultOnlyNavigation(
+			1,
+			"https://www.youtube.com/?authuser=1",
+			settings,
+		);
+		assert.equal(r2.action, "preserved-session");
+		assert.equal(r2.manualOverride, false);
+
+		// YouTube strips authuser=1 back to bare URL — must NOT loop
+		const r3 = await handleDefaultOnlyNavigation(
+			1,
+			"https://www.youtube.com/",
+			settings,
+		);
+		assert.equal(r3.action, "preserved-session");
+		assert.equal(mock.tabUpdates.length, 1);
+
+		// Fresh external video link in tab 2 preserves v and t query params
+		const r4 = await handleDefaultOnlyNavigation(
+			2,
+			"https://www.youtube.com/watch?v=xyz&t=42#top",
+			settings,
+		);
+		assert.equal(r4.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[1].url,
+			"https://www.youtube.com/watch?v=xyz&t=42&authuser=1#top",
+		);
+	});
+
+	it("opens Google One, Gmail, gmail.com, Drive, and Gemini on their configured accounts", async () => {
+		const settings = makeSettings();
+
+		await handleDefaultOnlyNavigation(
+			10,
+			"https://one.google.com/storage",
+			settings,
+		);
+		await handleDefaultOnlyNavigation(11, "https://gmail.com/", settings);
+		await handleDefaultOnlyNavigation(12, "https://mail.google.com/", settings);
+		await handleDefaultOnlyNavigation(
+			13,
+			"https://drive.google.com/",
+			settings,
+		);
+		await handleDefaultOnlyNavigation(
+			14,
+			"https://gemini.google.com/app",
+			settings,
+		);
+
+		assert.deepEqual(mock.tabUpdates, [
+			{ tabId: 10, url: "https://one.google.com/u/1/storage" },
+			{ tabId: 11, url: "https://mail.google.com/mail/u/1/" },
+			{ tabId: 12, url: "https://mail.google.com/mail/u/1/" },
+			{ tabId: 13, url: "https://drive.google.com/drive/u/0/" },
+			{ tabId: 14, url: "https://gemini.google.com/u/1/app" },
+		]);
+	});
+
+	it("rolls back state if chrome.tabs.update fails so a later navigation can retry", async () => {
+		const settings = makeSettings();
+		mock.failNextTabUpdate = true;
+		const origError = console.error;
+		console.error = () => {};
+
+		const r1 = await handleDefaultOnlyNavigation(
+			5,
+			"https://www.youtube.com/",
+			settings,
+		);
+		console.error = origError;
+		assert.equal(r1.action, "none");
+
+		const r2 = await handleDefaultOnlyNavigation(
+			5,
+			"https://www.youtube.com/",
+			settings,
+		);
+		assert.equal(r2.action, "redirected");
+		assert.equal(mock.tabUpdates.length, 1);
+	});
+});
+
+describe("Default Only — manual account switching & override preservation", () => {
+	it("respects YouTube native switch to Account A across videos, searches, back/forward, and switching back", async () => {
+		const settings = makeSettings();
+
+		// 1. Fresh YouTube tab → Account B
+		await handleDefaultOnlyNavigation(7, "https://www.youtube.com/", settings);
+		assert.equal(mock.tabUpdates.length, 1);
+
+		// 2. User manually switches to Account A via YouTube's /signin endpoint
+		const sw = await handleDefaultOnlyNavigation(
+			7,
+			"https://www.youtube.com/signin?action_handle_signin=true&authuser=0&next=%2F",
+			settings,
+		);
+		assert.equal(sw.action, "respected-explicit");
+		assert.equal(sw.manualOverride, true);
+		assert.equal(sw.accountNum, 0);
+		assert.equal(mock.tabUpdates.length, 1); // no redirect back to B!
+
+		// 3. Navigate to a video, search, and go back — Account A preserved
+		const v1 = await handleDefaultOnlyNavigation(
+			7,
+			"https://www.youtube.com/watch?v=video1",
+			settings,
+		);
+		const s1 = await handleDefaultOnlyNavigation(
+			7,
+			"https://www.youtube.com/results?search_query=music",
+			settings,
+		);
+		assert.equal(v1.action, "preserved-session");
+		assert.equal(v1.manualOverride, true);
+		assert.equal(s1.action, "preserved-session");
+		assert.equal(s1.manualOverride, true);
+		assert.equal(mock.tabUpdates.length, 1);
+
+		// 4. User manually switches back to Account B
+		const back = await handleDefaultOnlyNavigation(
+			7,
+			"https://www.youtube.com/?authuser=1",
+			settings,
+		);
+		assert.equal(back.action, "respected-explicit");
+		assert.equal(back.manualOverride, false);
+		assert.equal(back.accountNum, 1);
+		assert.equal(mock.tabUpdates.length, 1);
+
+		// 5. Saved preferred account config was never mutated
+		assert.equal(settings.siteSettings["www.youtube.com"], 1);
+	});
+
+	it("preserves manual switch across accounts.google.com / accounts.youtube.com bounce even when final URL is bare", async () => {
+		const settings = makeSettings();
+		const t0 = 1_000_000;
+
+		// Open YouTube → Account B
+		await handleDefaultOnlyNavigation(8, "https://www.youtube.com/", settings, {
+			now: t0,
+		});
+		assert.equal(mock.tabUpdates.length, 1);
+
+		// User clicks Switch Account → bounces via accounts.google.com & accounts.youtube.com
+		const a1 = await handleDefaultOnlyNavigation(
+			8,
+			"https://accounts.google.com/AccountChooser?continue=https://www.youtube.com/",
+			settings,
+			{ now: t0 + 1000 },
+		);
+		assert.equal(a1.action, "preserved-auth-flow");
+
+		const a2 = await handleDefaultOnlyNavigation(
+			8,
+			"https://accounts.youtube.com/accounts/SetSID?ssdc=1",
+			settings,
+			{ now: t0 + 2000 },
+		);
+		assert.equal(a2.action, "preserved-auth-flow");
+
+		// Returns to bare youtube.com after cookie handoff → must NOT redirect back to B!
+		const ret = await handleDefaultOnlyNavigation(
+			8,
+			"https://www.youtube.com/",
+			settings,
+			{ now: t0 + 3000 },
+		);
+		assert.equal(ret.action, "respected-explicit");
+		assert.equal(ret.manualOverride, true);
+		assert.equal(mock.tabUpdates.length, 1);
+	});
+
+	it("respects explicitly account-targeted URLs even in a brand-new tab (e.g. Gmail native switcher opening new tab)", async () => {
+		const settings = makeSettings();
+
+		// Gmail native account picker opens Account A (/u/0/) in a new tab
+		const res = await handleDefaultOnlyNavigation(
+			20,
+			"https://mail.google.com/mail/u/0/#inbox",
+			settings,
+		);
+		assert.equal(res.action, "respected-explicit");
+		assert.equal(res.manualOverride, true);
+		assert.equal(res.accountNum, 0);
+		assert.equal(mock.tabUpdates.length, 0);
+
+		// Subsequent navigation in that tab remains on Account A
+		const next = await handleDefaultOnlyNavigation(
+			20,
+			"https://mail.google.com/mail/u/0/#sent",
+			settings,
+		);
+		assert.equal(next.action, "respected-explicit");
+		assert.equal(next.manualOverride, true);
+		assert.equal(mock.tabUpdates.length, 0);
+	});
+
+	it("opens a fresh independent YouTube tab on Account B even while another tab has manual override", async () => {
+		const settings = makeSettings();
+
+		// Tab 1 switches to Account A
+		await handleDefaultOnlyNavigation(
+			1,
+			"https://www.youtube.com/?authuser=0",
+			settings,
+		);
+		assert.equal(mock.tabUpdates.length, 0);
+
+		// Fresh Tab 2 opens bare YouTube → Account B
+		const res = await handleDefaultOnlyNavigation(
+			2,
+			"https://www.youtube.com/watch?v=fresh",
+			settings,
+		);
+		assert.equal(res.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://www.youtube.com/watch?v=fresh&authuser=1",
+		);
+	});
+});
+
+describe("Default Only — tab lifecycle, service worker suspension, and reset", () => {
+	it("persists manual override across MV3 service worker suspension", async () => {
+		const settings = makeSettings();
+
+		await handleDefaultOnlyNavigation(9, "https://www.youtube.com/", settings);
+		await handleDefaultOnlyNavigation(
+			9,
+			"https://www.youtube.com/?authuser=0",
+			settings,
+		);
+
+		restartWorker(); // simulate MV3 worker unload
+
+		const afterRestart = await handleDefaultOnlyNavigation(
+			9,
+			"https://www.youtube.com/watch?v=after-sleep",
+			settings,
+		);
+		assert.equal(afterRestart.action, "preserved-session");
+		assert.equal(afterRestart.manualOverride, true);
+		assert.equal(mock.tabUpdates.length, 1);
+	});
+
+	it("cleans up state when tab navigates away to non-Google site or another Google service", async () => {
+		const settings = makeSettings();
+
+		// Open YouTube in tab 3, manually switch to Account A
+		await handleDefaultOnlyNavigation(
+			3,
+			"https://www.youtube.com/?authuser=0",
+			settings,
+		);
+		assert.equal(mock.tabUpdates.length, 0);
+
+		// Navigate away to non-Google site → cleans up tab 3 state
+		const away = await handleDefaultOnlyNavigation(
+			3,
+			"https://example.com/",
+			settings,
+		);
+		assert.equal(away.action, "cleaned");
+
+		// Return to bare YouTube in tab 3 → treated as fresh visit → Account B
+		const back = await handleDefaultOnlyNavigation(
+			3,
+			"https://www.youtube.com/",
+			settings,
+		);
+		assert.equal(back.action, "redirected");
+		assert.equal(mock.tabUpdates[0].url, "https://www.youtube.com/?authuser=1");
+
+		// Navigate to another Google service (Google One) → cleans YouTube context, redirects One
+		const one = await handleDefaultOnlyNavigation(
+			3,
+			"https://one.google.com/",
+			settings,
+		);
+		assert.equal(one.action, "redirected");
+		assert.equal(mock.tabUpdates[1].url, "https://one.google.com/u/1/");
+
+		await loadTabState();
+		assert.equal(getTabSiteContext(3, "www.youtube.com"), null);
+		assert.ok(getTabSiteContext(3, "one.google.com"));
+	});
+
+	it("cleans up on tab close and on global settings reset", async () => {
+		const settings = makeSettings();
+		await handleDefaultOnlyNavigation(4, "https://www.youtube.com/", settings);
+		await cleanupTabState(4);
+		assert.equal(getTabSiteContext(4, "www.youtube.com"), null);
+
+		await handleDefaultOnlyNavigation(5, "https://www.youtube.com/", settings);
+		clearTabState();
+		assert.equal(getTabSiteContext(5, "www.youtube.com"), null);
+	});
+
+	it("handles resetTabOverride to return an overridden tab back to preferred account", async () => {
+		const settings = makeSettings();
+
+		await handleDefaultOnlyNavigation(
+			6,
+			"https://mail.google.com/mail/u/0/#inbox",
+			settings,
+		);
+		const before = await getTabOverrideStatus(
+			6,
+			"https://mail.google.com/mail/u/0/#inbox",
+			settings,
+		);
+		assert.equal(before.hasManualOverride, true);
+		assert.equal(before.preferredAccount, 1);
+
+		const didReset = await resetTabOverride(
+			6,
+			"https://mail.google.com/mail/u/0/#inbox",
+			settings,
+		);
+		assert.equal(didReset, true);
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://mail.google.com/mail/u/1/#inbox",
+		);
+
+		const after = await getTabOverrideStatus(
+			6,
+			"https://mail.google.com/mail/u/1/#inbox",
+			settings,
+		);
+		assert.equal(after.hasManualOverride, false);
+	});
+
+	it("does not redirect when preferred account is signed out, disabled, or unconfigured", async () => {
+		// Preferred account signed out (only Account A signed in)
+		const signedOut = makeSettings({
+			accounts: [{ index: 0, email: "account-a@example.com" }],
+		});
+		const r1 = await handleDefaultOnlyNavigation(
+			30,
+			"https://www.youtube.com/",
+			signedOut,
+		);
+		assert.equal(r1.action, "none");
+
+		// Disabled site
+		const disabled = makeSettings({
+			siteSettings: { "www.youtube.com": SITE_DISABLED },
+			globalAccountEnabled: true,
+		});
+		const r2 = await handleDefaultOnlyNavigation(
+			31,
+			"https://www.youtube.com/",
+			disabled,
+		);
+		assert.equal(r2.action, "none");
+
+		// Unconfigured site with global default off
+		const unconfigured = makeSettings({
+			siteSettings: {},
+			globalAccountEnabled: false,
+		});
+		const r3 = await handleDefaultOnlyNavigation(
+			32,
+			"https://www.youtube.com/",
+			unconfigured,
+		);
+		assert.equal(r3.action, "none");
+		assert.equal(mock.tabUpdates.length, 0);
+	});
+
+	it("follows account reordering dynamically by email", async () => {
+		// Account B moved from index 1 -> index 0
+		const reordered = makeSettings({
+			accounts: [
+				{ index: 0, email: "account-b@example.com" },
+				{ index: 1, email: "account-a@example.com" },
+			],
+		});
+		const r = await handleDefaultOnlyNavigation(
+			40,
+			"https://www.youtube.com/watch?v=reordered",
+			reordered,
+		);
+		assert.equal(r.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://www.youtube.com/watch?v=reordered&authuser=0",
+		);
+	});
+
+	it("restores open tab states on install/update without disrupting them", async () => {
+		const settings = makeSettings();
+		mock.openTabs = [
+			{ id: 101, url: "https://www.youtube.com/watch?v=open" },
+			{ id: 102, url: "https://mail.google.com/mail/u/0/#inbox" },
+			{ id: 103, url: "https://example.com/" },
+		];
+
+		await restoreDefaultOnlyTabStates(settings);
+
+		const ytNext = await handleDefaultOnlyNavigation(
+			101,
+			"https://www.youtube.com/watch?v=next",
+			settings,
+		);
+		assert.equal(ytNext.action, "preserved-session");
+
+		const mailStatus = await getTabOverrideStatus(
+			102,
+			"https://mail.google.com/mail/u/0/#inbox",
+			settings,
+		);
+		assert.equal(mailStatus.hasManualOverride, true);
+		assert.equal(mock.tabUpdates.length, 0);
+	});
+});

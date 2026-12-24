@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
 	GOOGLE_DOMAINS,
 	getSiteKey,
+	MODES,
 	SITE_DISABLED,
 } from "../src/lib/constants.js";
 import { applyRules, generateRules } from "../src/lib/rules.js";
@@ -57,6 +58,38 @@ function resolve(rules, url) {
 describe("generateRules — which rules exist", () => {
 	it("returns nothing when disabled", () => {
 		assert.deepEqual(generateRules(0, { "mail.google.com": 1 }, false, true), []);
+	});
+
+	it("returns nothing in default-only mode so native account switches are never hijacked", () => {
+		assert.deepEqual(
+			generateRules(
+				1,
+				{ "www.youtube.com": 1, "mail.google.com": 1 },
+				true,
+				true,
+				MODES.DEFAULT_ONLY,
+			),
+			[],
+		);
+	});
+
+	it("continues generating rules in proactive and passive modes", () => {
+		const proactive = generateRules(
+			0,
+			{ "www.youtube.com": 1 },
+			true,
+			false,
+			MODES.PROACTIVE,
+		);
+		const passive = generateRules(
+			0,
+			{ "www.youtube.com": 1 },
+			true,
+			false,
+			MODES.PASSIVE,
+		);
+		assert.equal(proactive.length, 1);
+		assert.deepEqual(proactive, passive);
 	});
 
 	it("returns nothing on a fresh install (no sites, global off)", () => {

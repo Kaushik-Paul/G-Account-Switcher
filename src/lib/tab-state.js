@@ -1,24 +1,27 @@
 /**
- * Per-tab sync tracker, persisted in `chrome.storage.session`.
+ * Per-tab state tracker, persisted in `chrome.storage.session`.
  *
- * Maps "tabId:siteKey" → accountNum. Once a tab has been redirected to (or
- * found on) the configured account for a site, it is never redirected for
- * that site again until the user changes settings (clear) or closes the tab.
- * This is what stops redirect loops on services that strip `authuser=` from
- * the URL after reading it (YouTube, Play Store, the Docs suite).
+ * Manages three session-scoped maps:
+ *   1. `tabSyncedStates`  — Proactive mode anti-loop tracker ("tabId:siteKey" → accountNum)
+ *   2. `tabContextStates` — Default Only mode per-tab context ("tabId:siteKey" → context object)
+ *   3. `tabAuthFlows`     — Pending auth-host hops ("tabId" → { fromSiteKey, startedAt })
  *
  * Why storage.session: MV3 service workers (and Firefox event pages) are
  * unloaded after ~30 seconds of inactivity, which wipes any in-memory state.
  * Session storage survives that, but is cleared when the browser closes —
- * which is exactly right, because tab IDs are not stable across restarts.
+ * which is right, because tab IDs are not stable across restarts.
  *
- * The in-memory Map is a write-through cache. If `storage.session` is not
- * available the tracker degrades to memory-only.
+ * The in-memory Maps act as write-through caches. If `storage.session` is not
+ * available, the tracker degrades to memory-only.
  */
 
 const SESSION_KEY = "tabSyncedStates";
+const CONTEXT_SESSION_KEY = "tabContextStates";
+const AUTH_FLOW_SESSION_KEY = "tabAuthFlows";
 
 const states = new Map();
+const contextStates = new Map();
+const authFlows = new Map();
 let loading = null;
 // Bumped by clearTabState() so a storage read that was already in flight
 // when the tracker was cleared cannot merge its stale snapshot back in.
@@ -32,18 +35,33 @@ function sessionArea() {
 	}
 }
 
-function persist() {
+function persistKey(key, map) {
 	const area = sessionArea();
 	if (!area) return;
 	try {
-		Promise.resolve(
-			area.set({ [SESSION_KEY]: Object.fromEntries(states) }),
-		).catch((error) => {
-			console.warn("[G-Account Switcher] Could not persist tab state:", error);
-		});
+		Promise.resolve(area.set({ [key]: Object.fromEntries(map) })).catch(
+			(error) => {
+				console.warn(
+					"[G-Account Switcher] Could not persist tab state:",
+					error,
+				);
+			},
+		);
 	} catch (error) {
 		console.warn("[G-Account Switcher] Could not persist tab state:", error);
 	}
+}
+
+function persist() {
+	persistKey(SESSION_KEY, states);
+}
+
+function persistContexts() {
+	persistKey(CONTEXT_SESSION_KEY, contextStates);
+}
+
+function persistAuthFlows() {
+	persistKey(AUTH_FLOW_SESSION_KEY, authFlows);
 }
 
 function trackingKey(tabId, siteKey) {
@@ -63,10 +81,26 @@ export function loadTabState() {
 		if (!area) return;
 		const startedAt = generation;
 		try {
-			const stored = (await area.get(SESSION_KEY))?.[SESSION_KEY] ?? {};
+			const [syncedRes, contextRes, authFlowRes] = await Promise.all([
+				area.get(SESSION_KEY),
+				area.get(CONTEXT_SESSION_KEY),
+				area.get(AUTH_FLOW_SESSION_KEY),
+			]);
 			if (startedAt !== generation) return; // cleared while we were reading
-			for (const [key, value] of Object.entries(stored)) {
+
+			const storedSynced = syncedRes?.[SESSION_KEY] ?? {};
+			for (const [key, value] of Object.entries(storedSynced)) {
 				if (!states.has(key)) states.set(key, value);
+			}
+
+			const storedContexts = contextRes?.[CONTEXT_SESSION_KEY] ?? {};
+			for (const [key, value] of Object.entries(storedContexts)) {
+				if (!contextStates.has(key)) contextStates.set(key, value);
+			}
+
+			const storedAuthFlows = authFlowRes?.[AUTH_FLOW_SESSION_KEY] ?? {};
+			for (const [key, value] of Object.entries(storedAuthFlows)) {
+				if (!authFlows.has(key)) authFlows.set(key, value);
 			}
 		} catch (error) {
 			console.warn("[G-Account Switcher] Could not load tab state:", error);
@@ -74,6 +108,8 @@ export function loadTabState() {
 	})();
 	return loading;
 }
+
+// ─── Proactive Mode Sync Tracker ───
 
 /**
  * Has this tab already been synced to `accountNum` for `siteKey`?
@@ -98,34 +134,177 @@ export function forgetTabSync(tabId, siteKey) {
 	if (states.delete(trackingKey(tabId, siteKey))) persist();
 }
 
+// ─── Default Only Mode Context Tracker ───
+
 /**
- * Forget everything, so every tab is re-synced on its next navigation.
- * Called whenever settings change.
+ * Get the Default Only context for a tab+siteKey.
+ * Call `loadTabState()` first.
+ *
+ * @param {number} tabId
+ * @param {string} siteKey
+ * @returns {Object|null}
+ */
+export function getTabSiteContext(tabId, siteKey) {
+	return contextStates.get(trackingKey(tabId, siteKey)) ?? null;
+}
+
+/**
+ * Get all Default Only contexts tracked for a tab.
+ * Call `loadTabState()` first.
+ *
+ * @param {number} tabId
+ * @returns {Array<Object>}
+ */
+export function getTabSiteContexts(tabId) {
+	const prefix = `${tabId}:`;
+	const out = [];
+	for (const [key, value] of contextStates.entries()) {
+		if (key.startsWith(prefix)) out.push(value);
+	}
+	return out;
+}
+
+/**
+ * Save Default Only context for a tab+siteKey.
+ * Call `loadTabState()` first.
+ *
+ * @param {number} tabId
+ * @param {string} siteKey
+ * @param {Object} context
+ */
+export function setTabSiteContext(tabId, siteKey, context) {
+	contextStates.set(trackingKey(tabId, siteKey), {
+		...context,
+		tabId,
+		siteKey,
+	});
+	persistContexts();
+}
+
+/**
+ * Forget a single tab+siteKey Default Only context.
+ *
+ * @param {number} tabId
+ * @param {string} siteKey
+ */
+export function forgetTabSiteContext(tabId, siteKey) {
+	if (contextStates.delete(trackingKey(tabId, siteKey))) {
+		persistContexts();
+	}
+}
+
+/**
+ * Remove Default Only contexts for other Google services in the same tab
+ * when the tab navigates to a different service.
+ * Call `loadTabState()` first.
+ *
+ * @param {number} tabId
+ * @param {string} keepSiteKey
+ */
+export function cleanupOtherSitesForTab(tabId, keepSiteKey) {
+	const prefix = `${tabId}:`;
+	const keepKey = trackingKey(tabId, keepSiteKey);
+	let changed = false;
+	for (const key of [...contextStates.keys()]) {
+		if (key.startsWith(prefix) && key !== keepKey) {
+			contextStates.delete(key);
+			changed = true;
+		}
+	}
+	if (changed) persistContexts();
+}
+
+/**
+ * Record that a tab entered a Google auth/account-switcher host
+ * (e.g. accounts.google.com or accounts.youtube.com).
+ * Call `loadTabState()` first.
+ *
+ * @param {number} tabId
+ * @param {string|null} fromSiteKey
+ * @param {number} [startedAt=Date.now()]
+ */
+export function markTabAuthFlow(
+	tabId,
+	fromSiteKey = null,
+	startedAt = Date.now(),
+) {
+	authFlows.set(String(tabId), { fromSiteKey, startedAt });
+	persistAuthFlows();
+}
+
+/**
+ * Read a pending auth-flow record for a tab.
+ * Call `loadTabState()` first.
+ *
+ * @param {number} tabId
+ * @returns {{fromSiteKey: string|null, startedAt: number}|null}
+ */
+export function getTabAuthFlow(tabId) {
+	return authFlows.get(String(tabId)) ?? null;
+}
+
+/**
+ * Clear a pending auth-flow record for a tab.
+ *
+ * @param {number} tabId
+ */
+export function clearTabAuthFlow(tabId) {
+	if (authFlows.delete(String(tabId))) {
+		persistAuthFlows();
+	}
+}
+
+// ─── Global & Per-Tab Cleanup ───
+
+/**
+ * Forget everything across both trackers, so every tab starts fresh.
+ * Called whenever settings change or extension is disabled.
  */
 export function clearTabState() {
 	// Anything still unloaded in storage.session is about to be overwritten,
 	// so there is nothing left to load, and a read already in flight is stale.
 	generation++;
 	loading = Promise.resolve();
+	const hadContexts = contextStates.size > 0;
+	const hadAuthFlows = authFlows.size > 0;
 	states.clear();
+	contextStates.clear();
+	authFlows.clear();
 	persist();
+	if (hadContexts) persistContexts();
+	if (hadAuthFlows) persistAuthFlows();
 }
 
 /**
- * Forget every record for one tab. Called when the tab is closed.
+ * Forget every record for one tab. Called when the tab is closed or navigates
+ * away from Google services.
  * @param {number} tabId
  */
 export async function cleanupTabState(tabId) {
 	await loadTabState();
 	const prefix = `${tabId}:`;
-	let changed = false;
+
+	let syncedChanged = false;
 	for (const key of [...states.keys()]) {
 		if (key.startsWith(prefix)) {
 			states.delete(key);
-			changed = true;
+			syncedChanged = true;
 		}
 	}
-	if (changed) persist();
+	if (syncedChanged) persist();
+
+	let contextsChanged = false;
+	for (const key of [...contextStates.keys()]) {
+		if (key.startsWith(prefix)) {
+			contextStates.delete(key);
+			contextsChanged = true;
+		}
+	}
+	if (contextsChanged) persistContexts();
+
+	if (authFlows.delete(String(tabId))) {
+		persistAuthFlows();
+	}
 }
 
 /**
@@ -134,6 +313,8 @@ export async function cleanupTabState(tabId) {
  */
 export function _resetForTests() {
 	states.clear();
+	contextStates.clear();
+	authFlows.clear();
 	loading = null;
 	generation = 0;
 }
