@@ -8,13 +8,13 @@ Google identifies accounts by a numeric index (0, 1, 2, ...) in URLs via two pat
 
 | Pattern                      | Example                        | Services                                                                                                                                                                                                                 |
 | ---------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Path-based** `/u/X/`       | `mail.google.com/mail/u/1/`    | Gmail, Drive (folders), Calendar, Contacts, Keep, Chat, Tasks, Photos, Groups, Gemini, AI Studio, Cloud Console, Admin Console, My Account, Notifications, Translate                                                     |
+| **Path-based** `/u/X/`       | `mail.google.com/mail/u/1/`    | Gmail, Drive (folders), Calendar, Contacts, Keep, Chat, Tasks, Photos, Groups, Gemini, AI Studio, Cloud Console, Admin Console, My Account, Google One, Notifications, Translate                                          |
 | **Query-based** `authuser=X` | `google.com/search?authuser=1` | Search, Maps, AI Mode, Docs, Sheets, Slides, Forms, Drawings, YouTube (+ Studio), Drive (file links), Meet, NotebookLM, Play Store, Analytics, Tag Manager, Looker Studio, Search Console, Ads, AdSense, AdMob, Firebase |
 
-This extension rewrites those indices using two layers (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
+This extension supports two redirection strategies depending on the selected mode (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 
-1. **`declarativeNetRequest`** — Rewrites `/u/X/` and `authuser=X` in URLs **before** the HTTP request is made. Zero flicker, zero double-loading.
-2. **Proactive mode** — Detects bare Google URLs (without any account param) and redirects them to include the configured account.
+1. **`declarativeNetRequest`** (Proactive & Passive modes) — Rewrites `/u/X/` and `authuser=X` in URLs **before** the HTTP request is made. Zero flicker, zero double-loading.
+2. **Tab-aware navigation** (Proactive & Default Only modes) — Applies your preferred account to bare Google URLs in a tab. In **Default Only** mode, network-level DNR rules are disabled so Google's native account switcher and explicitly targeted URLs are never overridden.
 
 ### Per-Site First
 
@@ -38,9 +38,11 @@ By default, the extension only activates based on **specific per-site configurat
 - **Manual account management** — Add accounts with custom labels (Work, Personal, etc.). Labels follow the account's e-mail address, so they stay with the right account when Google renumbers your accounts
 - **gmail.com redirect** — `gmail.com` and `www.gmail.com` are redirected to `mail.google.com/mail/u/X/`
 - **Per-site disable** — Disable redirection entirely for specific sites
-- **Two modes:**
+- **Three modes:**
   - **Proactive** (default) — Forces configured account on ALL matching Google URLs, even bare ones
   - **Passive** — Only rewrites URLs that already have `/u/X/` or `authuser=X`
+  - **Default Only** — Automatically opens Google services using your preferred account while respecting subsequent manual account changes (via Google's native account switcher) and explicitly targeted URLs. Includes a **Reset override** button in the popup to return an overridden tab to its preferred account.
+- **Email-backed preference tracking** — Saved per-site and global preferences store the chosen account's email alongside its index, so preferences automatically follow the right account if Google renumbers accounts after sign-in/out and skip redirection if the preferred account is signed out
 - **Dark / Light theme** — Automatically matches your system or browser color scheme via `prefers-color-scheme`
 - **Per-tab redirect tracking** — Proactive redirects only fire on first visit to a domain in each tab, so you don't lose progress on YouTube, Play Store, Docs and similar services
 - **30+ Google domains covered** — Including all Workspace, Developer, Ads, and AI services. Sub-service disambiguation for Maps and AI mode on `www.google.com`, and all Docs suite services on `docs.google.com`
@@ -84,7 +86,9 @@ For manual/development loading:
 4. Click an avatar to assign that account to the current site — the page auto-refreshes
 5. Configure additional sites via the **Site Settings** section (click **+ Add** or use inline editing)
 6. (Optional) Expand the **Global Default** section and enable it to set a fallback account for all unconfigured sites
-7. Choose between **Proactive** and **Passive** mode at the bottom of the popup
+7. Choose between **Proactive**, **Passive**, and **Default Only** mode at the bottom of the popup:
+   - Choose **Default Only** if you keep one Google account connected to Chrome Sync (Account A) and want YouTube, Google One, Gmail, or other services to open with a different preferred account (Account B) by default **without** blocking manual switches back to Account A via Google's native account switcher.
+   - If you temporarily switch accounts in a tab while in **Default Only** mode, open the popup and click **Reset override** to jump that tab back to its configured preferred account.
 
 ## Permissions
 
@@ -107,7 +111,7 @@ For manual/development loading:
 
 **Ads & Monetization:** Google Ads, AdSense, AdMob.
 
-**Other:** YouTube, YouTube Studio, Google Search, Google Maps, Google Photos, Google Translate, Google Play Store, Google Admin Console, My Account, Google Analytics, Google Notifications.
+**Other:** YouTube, YouTube Studio, Google Search, Google Maps, Google Photos, Google Translate, Google Play Store, Google Admin Console, My Account, Google One, Google Analytics, Google Notifications.
 
 **Excluded:**
 
@@ -117,6 +121,40 @@ For manual/development loading:
 **Special Redirects:**
 
 - `gmail.com` / `www.gmail.com` → `mail.google.com/mail/u/X/`
+
+## Known Limitations
+
+- **Shared Google session cookies across tabs (especially YouTube):** Within a single Chrome profile, Google services such as YouTube store the active session in profile-wide cookies rather than isolating each tab. In **Default Only** mode, the extension tracks each tab independently (`chrome.storage.session`) and never forces a manually switched tab back to the default, and opening a fresh tab applies your preferred default account. However, Google's own cookie update from one tab can affect subsequent page loads in another open YouTube tab. Strict per-tab cookie isolation is not possible within a single Chrome profile without modifying authentication cookies (which this extension intentionally does not do).
+- **Direct navigation vs. server redirects:** In **Default Only** mode, network-level DNR rules are intentionally turned off so explicit `/u/N/` and `authuser=N` URLs from native switchers are respected. Bare URLs (`youtube.com`, `one.google.com`, `gmail.com`, `mail.google.com/`, etc.) redirect once on initial navigation via `chrome.tabs.onUpdated`, which causes a brief redirect on that first load.
+- **Chrome Sync:** The extension never touches Chrome Sync, Chrome's browser profile account, `chrome.storage.sync`, or Google auth cookie values.
+
+## Manual Verification Checklist (Two-Account Chrome Profile)
+
+Automated unit tests cover URL matching, email-based resolution, loop prevention, tab context persistence, DNR toggling, and background worker routing, but real two-account Google session behavior should be verified manually in Chrome:
+
+1. Build and load `dist/chrome/` via `chrome://extensions/` (**Developer mode** → **Load unpacked**).
+2. Keep Chrome Sync signed into Account A and sign into Account B as a secondary Google web account in the same profile.
+3. Click **🔍 Detect**, assign Account B to YouTube, Google One, and Gmail, and select **Default Only** mode.
+4. Verify:
+   - Chrome Sync settings remain connected to Account A.
+   - Opening `youtube.com`, a direct YouTube video link, `one.google.com`, and `mail.google.com` in fresh tabs opens Account B.
+   - Switching to Account A via YouTube's native account switcher stays on Account A across subsequent video clicks, searches, reloads, and back/forward navigation.
+   - Switching back to Account B via the native switcher or clicking **Reset override** in the popup returns to Account B.
+   - After letting the MV3 service worker go idle (~35s), navigating in the overridden tab still respects the manual selection.
+   - Switching modes back to **Proactive** and **Passive** preserves their existing behavior.
+
+## Maintaining This Fork & Syncing Upstream
+
+This repository tracks `origin` (your fork) and `upstream` (`https://github.com/zaxx-q/G-Account-Switcher.git`):
+
+```bash
+git fetch upstream
+git checkout main
+git pull origin main
+git checkout -b chore/sync-upstream
+git merge upstream/main   # resolve any conflicts, then test
+npm run check
+```
 
 ## Contributing
 

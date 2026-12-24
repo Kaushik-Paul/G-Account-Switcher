@@ -17,13 +17,15 @@ G-Account-Switcher/
 ├── src/
 │   ├── background.js             # Background script: rules, cookies, messages
 │   ├── lib/
-│   │   ├── constants.js          # 30+ Google domain mappings, siteKey/queryMatch config, storage keys
+│   │   ├── constants.js          # 30+ Google domain mappings, modes, siteKey/queryMatch config, storage keys
 │   │   ├── domains.js            # URL → domain entry matching (pure; shared by popup and background)
 │   │   ├── account-url.js        # Read / rewrite the account index in a URL (pure)
-│   │   ├── rules.js              # declarativeNetRequest rule generator
-│   │   ├── proactive.js          # Bare URL redirect logic
-│   │   ├── tab-state.js          # Per-tab sync tracker persisted in storage.session
-│   │   ├── accounts.js           # Account detection (reuses existing tabs)
+│   │   ├── account-resolver.js   # Email-backed preferred account resolution & stale-index reconciliation (pure)
+│   │   ├── rules.js              # declarativeNetRequest rule generator (disabled in Default Only mode)
+│   │   ├── proactive.js          # Bare URL redirect logic (Proactive mode)
+│   │   ├── default-only.js       # Tab-aware Default Only navigation engine & manual override handling
+│   │   ├── tab-state.js          # Per-tab sync, Default Only context, and auth-flow tracker in storage.session
+│   │   ├── accounts.js           # Account detection (reuses existing tabs) + preference reconciliation
 │   │   ├── parse-accounts.js     # ListAccounts parsing and label-preserving merge (pure)
 │   │   └── storage.js            # chrome.storage.local helpers
 │   ├── popup/
@@ -89,7 +91,17 @@ The tracker lives in `chrome.storage.session` (see `tab-state.js`), not just in 
 
 The tracker is keyed by `getSiteKey(domain)` combined with `tabId` to prevent collisions between services sharing the same host (e.g., Forms vs Docs on `docs.google.com`) and to provide per-tab isolation.
 
-> **Note:** the tracker only governs *proactive* redirects of bare URLs. A site with a configured account is also enforced at the network layer: `declarativeNetRequest` rewrites any request that carries a different `/u/X/` or `authuser=X` (for example, from Gmail's built-in account picker) back to the configured account. To use another account temporarily, change the site's account in the popup, or set the site to **disabled** (`-1`).
+> **Note:** the `tabSyncedStates` tracker only governs *proactive* redirects of bare URLs. In **Proactive** and **Passive** modes, a site with a configured account is also enforced at the network layer via `declarativeNetRequest`. In **Default Only** mode, DNR rules are removed (`generateRules()` returns `[]`) and all redirection is handled by the tab-aware engine in `src/lib/default-only.js`.
+
+## Default Only Mode Architecture
+
+`Default Only` mode separates *initial preferred default* from *forced enforcement*:
+
+- **No DNR rules:** `generateRules()` returns `[]` when `mode === "default-only"`, so native Google account switcher requests (`/u/X/`, `?authuser=X`, YouTube's `/signin?action_handle_signin=true...`, `accounts.google.com` flows) are never intercepted at the network layer.
+- **Tab context in `chrome.storage.session`:** `tab-state.js` stores `tabContextStates` (`tabId:siteKey` → `{ preferredAccount, activeAccount, initialized, manualOverride, redirectInProgress, updatedAt }`) and `tabAuthFlows` (`tabId` → `{ fromSiteKey, startedAt }`) so manual overrides survive MV3 service worker suspension and clear cleanly on browser restart.
+- **Explicit switches & auth bounces:** Explicit `/u/N/`, `authuser=...`, service switcher/logout endpoints, and round-trips through `accounts.google.com` / `accounts.youtube.com` are respected and marked `manualOverride: true` (when differing from the preferred account) without modifying saved preferences.
+- **Lifecycle cleanup:** State is cleaned when a tab closes (`tabs.onRemoved`), navigates away from Google services, switches to a different Google service, or when settings/accounts change.
+- **Email-backed resolution:** `account-resolver.js` resolves preferences dynamically by normalized email (`siteAccountEmails`, `defaultAccountEmail`) against detected `accounts`, automatically remaps indices when Google reorders accounts, and skips redirection if the preferred account is currently signed out.
 
 ## Rule Priorities
 

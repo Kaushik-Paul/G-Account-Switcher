@@ -3,6 +3,26 @@
 All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.4.0] - 2026-12-24
+
+### Added
+
+- **Default Only redirection mode (`default-only`):** Applies your configured
+  preferred account on fresh Google service navigations while respecting
+  subsequent manual switches via Google's native account switcher and explicit
+  account URLs. Disables network-level `declarativeNetRequest` rewriting in this
+  mode and tracks per-tab context in `chrome.storage.session` so manual
+  overrides survive MV3 service worker suspension.
+- **Google One (`one.google.com`)** support in `GOOGLE_DOMAINS`.
+- **Email-backed account resolution (`account-resolver.js`):** Stores optional
+  normalized email mappings (`defaultAccountEmail`, `siteAccountEmails`) so
+  preferences follow the intended account when Google reorders account indices,
+  and avoids redirecting when the preferred account is signed out.
+- **Reset temporary account override** button in the popup's Current Site panel
+  when a manual override is active in Default Only mode, plus inline mode
+  descriptions.
+- `AGENTS.md` with project conventions and small-PR workflow guidelines.
+
 ## [3.3.1] - 2026-11-25
  
 ### Fixed

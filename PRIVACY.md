@@ -6,11 +6,11 @@ or to any third party.
 
 ## What it stores
 
-| Data                                                                             | Where             | Why                                                     |
-| -------------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------- |
-| Settings: on/off, mode, default account, per-site account choices                | `storage.local`   | Remember your configuration                             |
-| Account list: position, e-mail address, display name, profile-picture URL, label | `storage.local`   | Show your accounts in the popup and keep your labels    |
-| Which tabs were already redirected (tab ID → account)                            | `storage.session` | Prevent redirect loops; cleared when the browser closes |
+| Data                                                                             | Where             | Why                                                                                     |
+| -------------------------------------------------------------------------------- | ----------------- | --------------------------------------------------------------------------------------- |
+| Settings: on/off, mode, default account, per-site account choices & email maps   | `storage.local`   | Remember your configuration and keep preferences aligned if Google renumbers accounts   |
+| Account list: position, e-mail address, display name, profile-picture URL, label | `storage.local`   | Show your accounts in the popup and keep your labels                                    |
+| Per-tab redirect/override state and auth-flow markers (tab ID → service state)   | `storage.session` | Prevent redirect loops and preserve manual account switches; cleared on browser restart |
 
 `storage.local` stays on this device. The extension does not use the browser's
 synchronised storage, so your settings and the e-mail addresses in the account

@@ -1,6 +1,6 @@
 {
 	"name": "g-account-switcher",
-	"version": "3.3.1",
+	"version": "3.4.0",
 	"private": true,
 	"description": "Assign specific Google accounts to individual Google sites (Chrome and Firefox, Manifest V3).",
 	"type": "module",
