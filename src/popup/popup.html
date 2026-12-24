@@ -30,6 +30,10 @@
           <!-- Populated by JS -->
         </div>
         <div class="current-site-status" id="currentSiteStatus"></div>
+        <div class="current-site-override hidden" id="currentSiteOverride">
+          <span class="override-text" id="currentSiteOverrideText">Temporary manual switch active</span>
+          <button type="button" class="btn btn-sm" id="resetOverrideBtn" title="Return this tab to its configured preferred account">Reset override</button>
+        </div>
       </div>
     </div>
 
@@ -127,12 +131,16 @@
     </div>
 
     <!-- Mode (de-emphasized, at bottom) -->
-    <div class="section mode-footer">
-      <label for="modeSelect" class="label">Mode</label>
-      <select id="modeSelect" class="select">
-        <option value="proactive">Proactive (redirect bare URLs)</option>
-        <option value="passive">Passive (rewrite only)</option>
-      </select>
+    <div class="section mode-section">
+      <div class="mode-footer">
+        <label for="modeSelect" class="label">Mode</label>
+        <select id="modeSelect" class="select">
+          <option value="proactive">Proactive (redirect bare URLs)</option>
+          <option value="passive">Passive (rewrite only)</option>
+          <option value="default-only">Default Only (respect manual switches)</option>
+        </select>
+      </div>
+      <p class="mode-description" id="modeDescription"></p>
     </div>
 
     <!-- Status Bar -->

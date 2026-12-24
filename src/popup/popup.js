@@ -5,19 +5,23 @@
  * via icon-based avatar selector, site settings management, account
  * detection/management, collapsible global default section, and mode switching.
  */
+import { normalizeEmail } from "../lib/account-resolver.js";
 import {
 	GOOGLE_DOMAINS,
 	getSiteKey,
 	MAX_ACCOUNT_INDEX,
+	MODES,
 	SITE_DISABLED,
 	STORAGE_KEYS,
 } from "../lib/constants.js";
-import { findMatchingDomain, isGoogleHost } from "../lib/domains.js";
+import { resolveDefaultOnlyDomain } from "../lib/default-only.js";
+import { isGoogleHost } from "../lib/domains.js";
 import { getStorage, setStorage } from "../lib/storage.js";
 
 // ─── DOM References ───
 const enableToggle = document.getElementById("enableToggle");
 const modeSelect = document.getElementById("modeSelect");
+const modeDescription = document.getElementById("modeDescription");
 const accountListEl = document.getElementById("accountList");
 const emptyState = document.getElementById("emptyState");
 const detectBtn = document.getElementById("detectBtn");
@@ -41,6 +45,11 @@ const currentSiteSection = document.getElementById("currentSiteSection");
 const siteAccountIconsEl = document.getElementById("siteAccountIcons");
 const currentSiteName = document.getElementById("currentSiteName");
 const currentSiteStatus = document.getElementById("currentSiteStatus");
+const currentSiteOverride = document.getElementById("currentSiteOverride");
+const currentSiteOverrideText = document.getElementById(
+	"currentSiteOverrideText",
+);
+const resetOverrideBtn = document.getElementById("resetOverrideBtn");
 const globalHeader = document.getElementById("globalHeader");
 const globalArrow = document.getElementById("globalArrow");
 const globalBody = document.getElementById("globalBody");
@@ -49,9 +58,63 @@ const globalAccountRow = document.getElementById("globalAccountRow");
 const globalAccountSelect = document.getElementById("globalAccountSelect");
 const globalStatusBadge = document.getElementById("globalStatusBadge");
 
+const MODE_DESCRIPTIONS = {
+	[MODES.PROACTIVE]:
+		"Forces the configured account on matching Google URLs, including bare URLs.",
+	[MODES.PASSIVE]: "Only rewrites URLs that already contain an account index.",
+	[MODES.DEFAULT_ONLY]:
+		"Automatically opens Google services using your preferred account while respecting subsequent manual account changes.",
+};
+
 // ─── State ───
 let currentSettings = {};
 let currentTab = null;
+let currentTabContext = null;
+
+function emailForAccountIndex(index) {
+	const acc = (currentSettings.accounts || []).find((a) => a.index === index);
+	return normalizeEmail(acc?.email);
+}
+
+function updateModeDescription() {
+	const mode = currentSettings.mode || MODES.PROACTIVE;
+	modeDescription.textContent = MODE_DESCRIPTIONS[mode] || "";
+}
+
+async function refreshTabContext() {
+	if (!currentTab?.id || currentSettings.mode !== MODES.DEFAULT_ONLY) {
+		currentTabContext = null;
+		renderCurrentSiteOverride();
+		return;
+	}
+	try {
+		const res = await chrome.runtime.sendMessage({
+			type: "getTabContext",
+			tabId: currentTab.id,
+		});
+		currentTabContext = res?.success ? res.status : null;
+	} catch {
+		currentTabContext = null;
+	}
+	renderCurrentSiteOverride();
+}
+
+function renderCurrentSiteOverride() {
+	if (
+		currentSettings.mode === MODES.DEFAULT_ONLY &&
+		currentTabContext?.configured &&
+		currentTabContext?.hasManualOverride
+	) {
+		const active = currentTabContext.context?.activeAccount;
+		currentSiteOverrideText.textContent =
+			active !== null && active !== undefined
+				? `Temporary override active (Account ${active})`
+				: "Temporary manual account override active";
+		currentSiteOverride.classList.remove("hidden");
+	} else {
+		currentSiteOverride.classList.add("hidden");
+	}
+}
 
 // ─── Status Messages ───
 let statusTimeout = null;
@@ -93,7 +156,7 @@ function getShortLabel(account) {
  */
 function findCurrentSiteDomain(url) {
 	if (!url) return null;
-	return findMatchingDomain(url, { resolveGmailAlias: true });
+	return resolveDefaultOnlyDomain(url)?.domain ?? null;
 }
 
 /**
@@ -168,6 +231,7 @@ function renderCurrentSite() {
 
 	// Status line
 	updateCurrentSiteStatusText(key, currentSetting, accounts);
+	renderCurrentSiteOverride();
 }
 
 /**
@@ -272,27 +336,41 @@ async function handleCurrentSiteSelection(accountIndex) {
 
 	const key = getSiteKey(domain);
 	const siteSettings = { ...(currentSettings.siteSettings || {}) };
+	const siteAccountEmails = { ...(currentSettings.siteAccountEmails || {}) };
 	let shouldRefresh = true;
 
 	if (accountIndex === null) {
 		// Remove site setting — use default
 		delete siteSettings[key];
+		delete siteAccountEmails[key];
 		showStatus(`Removed setting for ${key}`, "info");
 	} else if (accountIndex === SITE_DISABLED) {
 		// Disable redirection
 		siteSettings[key] = SITE_DISABLED;
+		delete siteAccountEmails[key];
 		showStatus(`Redirection disabled for ${key}`, "info");
 		shouldRefresh = false;
 	} else {
 		// Set specific account
 		siteSettings[key] = accountIndex;
+		const email = emailForAccountIndex(accountIndex);
+		if (email) {
+			siteAccountEmails[key] = email;
+		} else {
+			delete siteAccountEmails[key];
+		}
 		const acc = currentSettings.accounts?.find((a) => a.index === accountIndex);
 		const label = acc?.label || acc?.email || `Account ${accountIndex}`;
 		showStatus(`${key} → ${label}`, "success");
 	}
 
 	currentSettings.siteSettings = siteSettings;
-	await updateSettingsAndWait({ [STORAGE_KEYS.SITE_SETTINGS]: siteSettings });
+	currentSettings.siteAccountEmails = siteAccountEmails;
+	await updateSettingsAndWait({
+		[STORAGE_KEYS.SITE_SETTINGS]: siteSettings,
+		[STORAGE_KEYS.SITE_ACCOUNT_EMAILS]: siteAccountEmails,
+	});
+	currentTabContext = null;
 	renderCurrentSite();
 	renderSiteSettings(siteSettings, currentSettings.accounts);
 
@@ -459,8 +537,13 @@ async function removeAccount(index) {
 	// If the removed account was the global default, reset to first available or 0
 	if (currentSettings.defaultAccount === index) {
 		const newDefault = accounts.length > 0 ? accounts[0].index : 0;
+		const newDefaultEmail = emailForAccountIndex(newDefault);
 		currentSettings.defaultAccount = newDefault;
-		await updateSettingsAndWait({ [STORAGE_KEYS.DEFAULT_ACCOUNT]: newDefault });
+		currentSettings.defaultAccountEmail = newDefaultEmail;
+		await updateSettingsAndWait({
+			[STORAGE_KEYS.DEFAULT_ACCOUNT]: newDefault,
+			[STORAGE_KEYS.DEFAULT_ACCOUNT_EMAIL]: newDefaultEmail,
+		});
 	}
 
 	renderAccounts(accounts);
@@ -706,10 +789,26 @@ function startInlineEdit(host, currentAccountIndex, infoEl) {
 				...(currentSettings.siteSettings || {}),
 				[host]: newIndex,
 			};
+			const siteAccountEmails = {
+				...(currentSettings.siteAccountEmails || {}),
+			};
+			if (newIndex === SITE_DISABLED) {
+				delete siteAccountEmails[host];
+			} else {
+				const email = emailForAccountIndex(newIndex);
+				if (email) {
+					siteAccountEmails[host] = email;
+				} else {
+					delete siteAccountEmails[host];
+				}
+			}
 			currentSettings.siteSettings = siteSettings;
+			currentSettings.siteAccountEmails = siteAccountEmails;
 			await updateSettingsAndWait({
 				[STORAGE_KEYS.SITE_SETTINGS]: siteSettings,
+				[STORAGE_KEYS.SITE_ACCOUNT_EMAILS]: siteAccountEmails,
 			});
+			currentTabContext = null;
 			renderCurrentSite();
 			showStatus(
 				`${host} → ${newIndex === SITE_DISABLED ? "Disabled" : `Account ${newIndex}`}`,
@@ -729,9 +828,16 @@ function startInlineEdit(host, currentAccountIndex, infoEl) {
 
 async function removeSiteSetting(host) {
 	const siteSettings = { ...currentSettings.siteSettings };
+	const siteAccountEmails = { ...(currentSettings.siteAccountEmails || {}) };
 	delete siteSettings[host];
+	delete siteAccountEmails[host];
 	currentSettings.siteSettings = siteSettings;
-	await updateSettingsAndWait({ [STORAGE_KEYS.SITE_SETTINGS]: siteSettings });
+	currentSettings.siteAccountEmails = siteAccountEmails;
+	await updateSettingsAndWait({
+		[STORAGE_KEYS.SITE_SETTINGS]: siteSettings,
+		[STORAGE_KEYS.SITE_ACCOUNT_EMAILS]: siteAccountEmails,
+	});
+	currentTabContext = null;
 	renderSiteSettings(siteSettings, currentSettings.accounts);
 	renderCurrentSite();
 	showStatus(`Setting removed for ${host}`, "info");
@@ -785,7 +891,10 @@ async function saveNewSiteSetting() {
 		accountIndex < -1 ||
 		accountIndex > MAX_ACCOUNT_INDEX
 	) {
-		showStatus(`Account must be 0-${MAX_ACCOUNT_INDEX}, or -1 to disable`, "error");
+		showStatus(
+			`Account must be 0-${MAX_ACCOUNT_INDEX}, or -1 to disable`,
+			"error",
+		);
 		return;
 	}
 
@@ -793,8 +902,24 @@ async function saveNewSiteSetting() {
 		...(currentSettings.siteSettings || {}),
 		[host]: accountIndex,
 	};
+	const siteAccountEmails = { ...(currentSettings.siteAccountEmails || {}) };
+	if (accountIndex === SITE_DISABLED) {
+		delete siteAccountEmails[host];
+	} else {
+		const email = emailForAccountIndex(accountIndex);
+		if (email) {
+			siteAccountEmails[host] = email;
+		} else {
+			delete siteAccountEmails[host];
+		}
+	}
 	currentSettings.siteSettings = siteSettings;
-	await updateSettingsAndWait({ [STORAGE_KEYS.SITE_SETTINGS]: siteSettings });
+	currentSettings.siteAccountEmails = siteAccountEmails;
+	await updateSettingsAndWait({
+		[STORAGE_KEYS.SITE_SETTINGS]: siteSettings,
+		[STORAGE_KEYS.SITE_ACCOUNT_EMAILS]: siteAccountEmails,
+	});
+	currentTabContext = null;
 
 	addSiteSettingForm.classList.add("hidden");
 	renderSiteSettings(siteSettings, currentSettings.accounts);
@@ -877,10 +1002,22 @@ async function handleDetect() {
 		});
 
 		if (response?.success && response.accounts) {
-			currentSettings.accounts = response.accounts;
-			renderAccounts(response.accounts);
+			const updated = await getStorage([
+				STORAGE_KEYS.ACCOUNTS,
+				STORAGE_KEYS.SITE_SETTINGS,
+				STORAGE_KEYS.SITE_ACCOUNT_EMAILS,
+				STORAGE_KEYS.DEFAULT_ACCOUNT,
+				STORAGE_KEYS.DEFAULT_ACCOUNT_EMAIL,
+			]);
+			Object.assign(currentSettings, updated);
+			renderAccounts(currentSettings.accounts);
+			renderSiteSettings(
+				currentSettings.siteSettings || {},
+				currentSettings.accounts || [],
+			);
 			renderCurrentSite();
 			renderGlobalSection();
+			await refreshTabContext();
 			showStatus(`Found ${response.accounts.length} account(s)`, "success");
 		} else {
 			showStatus(
@@ -911,8 +1048,35 @@ enableToggle.addEventListener("change", async () => {
 
 modeSelect.addEventListener("change", async () => {
 	currentSettings.mode = modeSelect.value;
-	await setStorage({ [STORAGE_KEYS.MODE]: modeSelect.value });
-	showStatus(`Mode: ${modeSelect.value}`, "info");
+	updateModeDescription();
+	await updateSettingsAndWait({ [STORAGE_KEYS.MODE]: modeSelect.value });
+	await refreshTabContext();
+	const modeLabels = {
+		[MODES.PROACTIVE]: "Proactive",
+		[MODES.PASSIVE]: "Passive",
+		[MODES.DEFAULT_ONLY]: "Default Only",
+	};
+	showStatus(
+		`Mode: ${modeLabels[modeSelect.value] || modeSelect.value}`,
+		"info",
+	);
+});
+
+resetOverrideBtn.addEventListener("click", async () => {
+	if (!currentTab?.id) return;
+	try {
+		const res = await chrome.runtime.sendMessage({
+			type: "resetTabOverride",
+			tabId: currentTab.id,
+		});
+		if (res?.success) {
+			currentTabContext = null;
+			renderCurrentSiteOverride();
+			showStatus("Returned tab to preferred account", "success");
+		}
+	} catch (error) {
+		showStatus(`Reset failed: ${error.message}`, "error");
+	}
 });
 
 detectBtn.addEventListener("click", handleDetect);
@@ -942,9 +1106,15 @@ globalAccountToggle.addEventListener("change", async (e) => {
 	e.stopPropagation(); // Don't trigger collapse
 	const enabled = globalAccountToggle.checked;
 	currentSettings.globalAccountEnabled = enabled;
-	await updateSettingsAndWait({
-		[STORAGE_KEYS.GLOBAL_ACCOUNT_ENABLED]: enabled,
-	});
+	const defaultEmail = emailForAccountIndex(
+		currentSettings.defaultAccount || 0,
+	);
+	const payload = { [STORAGE_KEYS.GLOBAL_ACCOUNT_ENABLED]: enabled };
+	if (enabled && defaultEmail && !currentSettings.defaultAccountEmail) {
+		currentSettings.defaultAccountEmail = defaultEmail;
+		payload[STORAGE_KEYS.DEFAULT_ACCOUNT_EMAIL] = defaultEmail;
+	}
+	await updateSettingsAndWait(payload);
 	renderGlobalSection();
 	renderCurrentSite();
 	showStatus(
@@ -960,8 +1130,14 @@ globalAccountToggle.addEventListener("change", async (e) => {
 globalAccountSelect.addEventListener("change", async () => {
 	const index = parseInt(globalAccountSelect.value, 10);
 	const prevAccount = currentSettings.defaultAccount;
+	const email = emailForAccountIndex(index);
 	currentSettings.defaultAccount = index;
-	await updateSettingsAndWait({ [STORAGE_KEYS.DEFAULT_ACCOUNT]: index });
+	currentSettings.defaultAccountEmail = email;
+	await updateSettingsAndWait({
+		[STORAGE_KEYS.DEFAULT_ACCOUNT]: index,
+		[STORAGE_KEYS.DEFAULT_ACCOUNT_EMAIL]: email,
+	});
+	currentTabContext = null;
 	renderCurrentSite();
 	showStatus(`Global default set to Account ${index}`, "success");
 
@@ -986,9 +1162,11 @@ async function initPopup() {
 				STORAGE_KEYS.ENABLED,
 				STORAGE_KEYS.MODE,
 				STORAGE_KEYS.DEFAULT_ACCOUNT,
+				STORAGE_KEYS.DEFAULT_ACCOUNT_EMAIL,
 				STORAGE_KEYS.GLOBAL_ACCOUNT_ENABLED,
 				STORAGE_KEYS.ACCOUNTS,
 				STORAGE_KEYS.SITE_SETTINGS,
+				STORAGE_KEYS.SITE_ACCOUNT_EMAILS,
 			]),
 			chrome.tabs.query({ active: true, currentWindow: true }),
 		]);
@@ -998,13 +1176,15 @@ async function initPopup() {
 
 		// Set UI state
 		enableToggle.checked = settings.enabled !== false;
-		modeSelect.value = settings.mode || "proactive";
+		modeSelect.value = settings.mode || MODES.PROACTIVE;
+		updateModeDescription();
 
 		// Render sections
 		renderCurrentSite();
 		renderSiteSettings(settings.siteSettings || {}, settings.accounts || []);
 		renderAccounts(settings.accounts || []);
 		renderGlobalSection();
+		await refreshTabContext();
 	} catch (error) {
 		console.error("[G-Account Switcher] Popup init error:", error);
 		showStatus("Failed to load settings", "error");
