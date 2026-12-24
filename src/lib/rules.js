@@ -19,7 +19,12 @@
  * explicit means no two overlapping rules ever tie, so the result never
  * depends on rule ordering or on a browser's tie-breaking.
  */
-import { GOOGLE_DOMAINS, getSiteKey, SITE_DISABLED } from "./constants.js";
+import {
+	GOOGLE_DOMAINS,
+	getSiteKey,
+	MODES,
+	SITE_DISABLED,
+} from "./constants.js";
 
 const GLOBAL_RULE_BASE = 1;
 const SITE_RULE_BASE = 501;
@@ -217,10 +222,15 @@ function buildGmailRedirectRules(accountNum) {
 /**
  * Generate all declarativeNetRequest rules based on current settings.
  *
+ * In `default-only` mode, no DNR rules are generated so that explicit account
+ * URLs and native Google account-switcher flows are never hijacked at the
+ * network layer; tab-aware redirection handles initial defaults instead.
+ *
  * @param {number} defaultAccount - The global default account index
  * @param {Object} siteSettings - Map of host → account index (or SITE_DISABLED)
  * @param {boolean} enabled - Whether the extension is enabled
  * @param {boolean} globalAccountEnabled - Whether the global default account is active
+ * @param {string} [mode=MODES.PROACTIVE] - Active redirection mode
  * @returns {Array} Array of declarativeNetRequest rule objects
  */
 export function generateRules(
@@ -228,8 +238,9 @@ export function generateRules(
 	siteSettings = {},
 	enabled = true,
 	globalAccountEnabled = false,
+	mode = MODES.PROACTIVE,
 ) {
-	if (!enabled) {
+	if (!enabled || mode === MODES.DEFAULT_ONLY) {
 		return [];
 	}
 
@@ -360,6 +371,7 @@ let applyQueue = Promise.resolve();
  * @param {Object} siteSettings
  * @param {boolean} enabled
  * @param {boolean} globalAccountEnabled
+ * @param {string} [mode=MODES.PROACTIVE]
  * @returns {Promise<void>}
  */
 export function applyRules(
@@ -367,9 +379,16 @@ export function applyRules(
 	siteSettings,
 	enabled,
 	globalAccountEnabled,
+	mode = MODES.PROACTIVE,
 ) {
 	const run = () =>
-		applyRulesNow(defaultAccount, siteSettings, enabled, globalAccountEnabled);
+		applyRulesNow(
+			defaultAccount,
+			siteSettings,
+			enabled,
+			globalAccountEnabled,
+			mode,
+		);
 	const result = applyQueue.then(run);
 	// Keep the queue alive even if this call fails; the caller still sees
 	// the rejection through `result`.
@@ -377,12 +396,12 @@ export function applyRules(
 	return result;
 }
 
-
 async function applyRulesNow(
 	defaultAccount,
 	siteSettings,
 	enabled,
 	globalAccountEnabled,
+	mode = MODES.PROACTIVE,
 ) {
 	// Get all existing dynamic rules
 	const existingRules = await chrome.declarativeNetRequest.getDynamicRules();
@@ -394,6 +413,7 @@ async function applyRulesNow(
 		siteSettings,
 		enabled,
 		globalAccountEnabled,
+		mode,
 	);
 
 	// Atomic update: remove old, add new
@@ -403,7 +423,7 @@ async function applyRulesNow(
 	});
 
 	console.log(
-		`[G-Account Switcher] Applied ${addRules.length} rules (default: ${defaultAccount}, ` +
+		`[G-Account Switcher] Applied ${addRules.length} rules (mode: ${mode}, default: ${defaultAccount}, ` +
 			`sites: ${Object.keys(siteSettings || {}).length}, global: ${globalAccountEnabled}, enabled: ${enabled})`,
 	);
 }
