@@ -37,7 +37,7 @@ G-Account Switcher is a zero-runtime-dependency, Manifest V3 browser extension f
      ```bash
      git push -u origin <branch>
      gh pr create --repo Kaushik-Paul/G-Account-Switcher --base main --fill
-     gh pr merge --repo Kaushik-Paul/G-Account-Switcher --squash --delete-branch
+     gh pr merge <pr-number> --repo Kaushik-Paul/G-Account-Switcher --squash --delete-branch
      git checkout main && git pull origin main
      ```
 
@@ -45,20 +45,22 @@ G-Account Switcher is a zero-runtime-dependency, Manifest V3 browser extension f
 
 ## Codebase Map
 
-| Path                        | Responsibility                                                                               | Browser APIs?     |
-| --------------------------- | -------------------------------------------------------------------------------------------- | ----------------- |
-| `src/lib/constants.js`      | `GOOGLE_DOMAINS`, `getSiteKey()`, `STORAGE_DEFAULTS`, `STORAGE_KEYS`, sentinels              | No                |
-| `src/lib/domains.js`        | Pure URL → domain entry matching (`isGoogleHost`, `pathMatchesPrefix`, `findMatchingDomain`) | No                |
-| `src/lib/account-url.js`    | Pure read/rewrite of `/u/N/` and `authuser=N` (`extractAccount`, `buildAccountUrl`)          | No                |
-| `src/lib/parse-accounts.js` | Pure `ListAccounts` parser and email-preserving merge                                        | No                |
-| `src/lib/rules.js`          | `declarativeNetRequest` rule generation (`generateRules`) and serialized `applyRules()`      | Only `applyRules` |
-| `src/lib/tab-state.js`      | Per-tab session state persisted in `chrome.storage.session`                                  | Yes               |
-| `src/lib/proactive.js`      | Tab-level redirection, target resolution, force-switch                                       | Yes               |
-| `src/lib/accounts.js`       | In-page `ListAccounts` fetch via `chrome.scripting.executeScript`                            | Yes               |
-| `src/lib/storage.js`        | `chrome.storage.local` helpers (and legacy sync cleanup)                                     | Yes               |
-| `src/background.js`         | MV3 service worker entry point, listeners, messaging, badge                                  | Yes               |
-| `src/popup/`                | Popup UI (`popup.html`, `popup.css`, `popup.js`)                                             | Yes               |
-| `test/`                     | `node:test` unit tests + `test/helpers/chrome-mock.js`                                       | Mocked            |
+| Path                          | Responsibility                                                                               | Browser APIs?     |
+| ----------------------------- | -------------------------------------------------------------------------------------------- | ----------------- |
+| `src/lib/constants.js`        | `GOOGLE_DOMAINS`, `getSiteKey()`, `STORAGE_DEFAULTS`, `STORAGE_KEYS`, sentinels              | No                |
+| `src/lib/domains.js`          | Pure URL → domain entry matching (`isGoogleHost`, `pathMatchesPrefix`, `findMatchingDomain`) | No                |
+| `src/lib/account-url.js`      | Pure read/rewrite of `/u/N/` and `authuser=N` (`extractAccount`, `buildAccountUrl`)          | No                |
+| `src/lib/account-resolver.js` | Pure email-backed preferred account resolution & stale-index reconciliation                  | No                |
+| `src/lib/parse-accounts.js`   | Pure `ListAccounts` parser and email-preserving merge                                        | No                |
+| `src/lib/rules.js`            | `declarativeNetRequest` rule generation (`generateRules`) and serialized `applyRules()`      | Only `applyRules` |
+| `src/lib/tab-state.js`        | Per-tab session state (sync, Default Only context, auth flows) in `chrome.storage.session`   | Yes               |
+| `src/lib/proactive.js`        | Proactive mode bare-URL redirection and force-switch                                         | Yes               |
+| `src/lib/default-only.js`     | Default Only mode tab-aware navigation, manual switch handling, and override reset           | Yes               |
+| `src/lib/accounts.js`         | In-page `ListAccounts` fetch via `chrome.scripting.executeScript`                            | Yes               |
+| `src/lib/storage.js`          | `chrome.storage.local` helpers (and legacy sync cleanup)                                     | Yes               |
+| `src/background.js`           | MV3 service worker entry point, listeners, messaging, badge                                  | Yes               |
+| `src/popup/`                  | Popup UI (`popup.html`, `popup.css`, `popup.js`)                                             | Yes               |
+| `test/`                       | `node:test` unit tests + `test/helpers/chrome-mock.js`                                       | Mocked            |
 
 ## Architecture Invariants & Gotchas
 
