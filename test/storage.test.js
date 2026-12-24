@@ -46,7 +46,16 @@ describe("storage helpers", () => {
 
 	it("getAllSettings returns every setting", async () => {
 		const all = await getAllSettings();
-		for (const key of ["enabled", "mode", "defaultAccount", "globalAccountEnabled", "accounts", "siteSettings"]) {
+		for (const key of [
+			"enabled",
+			"mode",
+			"defaultAccount",
+			"defaultAccountEmail",
+			"globalAccountEnabled",
+			"accounts",
+			"siteSettings",
+			"siteAccountEmails",
+		]) {
 			assert.ok(key in all, key);
 		}
 	});

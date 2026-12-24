@@ -76,6 +76,16 @@ describe("buildAccountUrl — path domains", () => {
 		assert.equal(buildAccountUrl("https://aistudio.google.com/u/0/prompts/new_chat", studio, 3), "https://aistudio.google.com/u/3/prompts/new_chat");
 	});
 
+	it("handles Google One's /u/N/ URLs", () => {
+		const one = dom("https://one.google.com/");
+		assert.equal(one.type, "path");
+		assert.equal(extractAccount("https://one.google.com/u/1/storage", one), 1);
+		assert.equal(extractAccount("https://one.google.com/home", one), null);
+		assert.equal(buildAccountUrl("https://one.google.com/", one, 1), "https://one.google.com/u/1/");
+		assert.equal(buildAccountUrl("https://one.google.com/storage", one, 1), "https://one.google.com/u/1/storage");
+		assert.equal(buildAccountUrl("https://one.google.com/u/0/storage", one, 1), "https://one.google.com/u/1/storage");
+	});
+
 	it("refuses paths outside the domain's prefix", () => {
 		assert.equal(buildAccountUrl("https://mail.google.com/mailing", mail, 3), null);
 	});
