@@ -87,7 +87,7 @@ For manual/development loading:
 5. Configure additional sites via the **Site Settings** section (click **+ Add** or use inline editing)
 6. (Optional) Expand the **Global Default** section and enable it to set a fallback account for all unconfigured sites
 7. Choose between **Proactive**, **Passive**, and **Default Only** mode at the bottom of the popup:
-   - Choose **Default Only** if you keep one Google account connected to Chrome Sync (Account A) and want YouTube, Google One, Gmail, or other services to open with a different preferred account (Account B) by default **without** blocking manual switches back to Account A via Google's native account switcher.
+   - Choose **Default Only** if you keep one Google account connected to Chrome Sync (Account A) and want YouTube, Google One, Gmail, or **any** Google service to open with a different preferred account (Account B) by default **without** blocking manual switches back to Account A via Google's native account switcher. Enable **Global Default** with Account B so every Google site (including unlisted `*.google.com` services and fresh-tab `/u/0/` redirects) opens on Account B on first visit.
    - If you temporarily switch accounts in a tab while in **Default Only** mode, open the popup and click **Reset override** to jump that tab back to its configured preferred account.
 
 ## Permissions

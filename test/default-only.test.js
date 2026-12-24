@@ -324,7 +324,7 @@ describe("Default Only — manual account switching & override preservation", ()
 		assert.equal(mock.tabUpdates.length, 1);
 	});
 
-	it("respects explicitly account-targeted URLs even in a brand-new tab (e.g. Gmail native switcher opening new tab)", async () => {
+	it("respects explicitly account-targeted URLs opened from a Google tab (e.g. Gmail native switcher opening new tab)", async () => {
 		const settings = makeSettings();
 
 		// Gmail native account picker opens Account A (/u/0/) in a new tab
@@ -332,6 +332,7 @@ describe("Default Only — manual account switching & override preservation", ()
 			20,
 			"https://mail.google.com/mail/u/0/#inbox",
 			settings,
+			{ openedFromGoogleTab: true },
 		);
 		assert.equal(res.action, "respected-explicit");
 		assert.equal(res.manualOverride, true);
@@ -347,6 +348,84 @@ describe("Default Only — manual account switching & override preservation", ()
 		assert.equal(next.action, "respected-explicit");
 		assert.equal(next.manualOverride, true);
 		assert.equal(mock.tabUpdates.length, 0);
+	});
+
+	it("redirects a fresh tab's automatic Google /u/0/ 302 to Account B, then respects manual switch back to /u/0/", async () => {
+		const settings = makeSettings();
+
+		// Fresh tab typed mail.google.com or one.google.com -> Google 302'd to /u/0/
+		const r1 = await handleDefaultOnlyNavigation(
+			21,
+			"https://one.google.com/u/0/home",
+			settings,
+			{ openedFromGoogleTab: false },
+		);
+		assert.equal(r1.action, "redirected");
+		assert.equal(mock.tabUpdates[0].url, "https://one.google.com/u/1/home");
+
+		// Extension's redirect lands on /u/1/home
+		await handleDefaultOnlyNavigation(
+			21,
+			"https://one.google.com/u/1/home",
+			settings,
+		);
+
+		// Now user manually switches to Account A (/u/0/) in the same tab -> respected!
+		const sw = await handleDefaultOnlyNavigation(
+			21,
+			"https://one.google.com/u/0/home",
+			settings,
+		);
+		assert.equal(sw.action, "respected-explicit");
+		assert.equal(sw.manualOverride, true);
+		assert.equal(mock.tabUpdates.length, 1);
+	});
+
+	it("opens ANY unlisted Google service on Account B when Global Default is enabled, and still respects manual switches", async () => {
+		const settings = makeSettings({
+			globalAccountEnabled: true,
+			siteSettings: {},
+			siteAccountEmails: {},
+		});
+
+		// Unlisted Google services (Colab, Classroom, Pay) open on Account B first time
+		const r1 = await handleDefaultOnlyNavigation(
+			22,
+			"https://colab.research.google.com/",
+			settings,
+		);
+		assert.equal(r1.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://colab.research.google.com/?authuser=1",
+		);
+
+		const r2 = await handleDefaultOnlyNavigation(
+			23,
+			"https://classroom.google.com/u/0/h",
+			settings,
+		);
+		assert.equal(r2.action, "redirected");
+		assert.equal(mock.tabUpdates[1].url, "https://classroom.google.com/u/1/h");
+
+		// Manual switch on Classroom to /u/0/ is respected
+		const sw = await handleDefaultOnlyNavigation(
+			23,
+			"https://classroom.google.com/u/0/h",
+			settings,
+		);
+		assert.equal(sw.action, "respected-explicit");
+		assert.equal(sw.manualOverride, true);
+		assert.equal(mock.tabUpdates.length, 2);
+
+		// Excluded hosts like music.youtube.com and consent.google.com are still ignored
+		const ex = await handleDefaultOnlyNavigation(
+			24,
+			"https://music.youtube.com/",
+			settings,
+		);
+		assert.equal(ex.action, "cleaned");
+		assert.equal(mock.tabUpdates.length, 2);
 	});
 
 	it("opens a fresh independent YouTube tab on Account B even while another tab has manual override", async () => {
@@ -457,6 +536,7 @@ describe("Default Only — tab lifecycle, service worker suspension, and reset",
 			6,
 			"https://mail.google.com/mail/u/0/#inbox",
 			settings,
+			{ openedFromGoogleTab: true },
 		);
 		const before = await getTabOverrideStatus(
 			6,
