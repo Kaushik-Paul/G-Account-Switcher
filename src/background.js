@@ -226,7 +226,7 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 /**
  * Tab navigation listener for Proactive and Default Only modes.
  */
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, _tab) => {
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 	// Only act on actual URL changes (new navigations, link clicks, pushState).
 	// Ignore status-only updates (F5 reload, loading state changes) — those
 	// should never cause a redirect since the user is already on the page.
@@ -249,7 +249,20 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, _tab) => {
 	}
 
 	if (currentSettings.mode === MODES.DEFAULT_ONLY) {
-		await handleDefaultOnlyNavigation(tabId, url, currentSettings);
+		let openedFromGoogleTab = false;
+		if (tab?.openerTabId !== undefined) {
+			try {
+				const opener = await chrome.tabs.get(tab.openerTabId);
+				if (opener?.url) {
+					openedFromGoogleTab = isGoogleHost(new URL(opener.url).hostname);
+				}
+			} catch {
+				/* opener tab may already be closed */
+			}
+		}
+		await handleDefaultOnlyNavigation(tabId, url, currentSettings, {
+			openedFromGoogleTab,
+		});
 	}
 });
 

@@ -14,7 +14,7 @@
 import { normalizeEmail, resolvePreferredAccount } from "./account-resolver.js";
 import { buildAccountUrl, extractAccount } from "./account-url.js";
 import { GOOGLE_DOMAINS, getSiteKey } from "./constants.js";
-import { findMatchingDomain } from "./domains.js";
+import { findMatchingDomain, isGoogleHost } from "./domains.js";
 import {
 	cleanupOtherSitesForTab,
 	cleanupTabState,
@@ -33,12 +33,27 @@ const AUTH_FLOW_HOSTS = new Set([
 	"accounts.youtube.com",
 ]);
 
+const EXCLUDED_FALLBACK_HOSTS = new Set([
+	"accounts.google.com",
+	"accounts.youtube.com",
+	"music.youtube.com",
+	"consent.google.com",
+	"consent.youtube.com",
+	"ogs.google.com",
+	"apis.google.com",
+	"safebrowsing.google.com",
+	"pki.google.com",
+	"dl.google.com",
+]);
+
 const AUTH_FLOW_TTL_MS = 5 * 60 * 1000;
 
 const SERVICE_AUTH_PATH_RE =
 	/^\/(signin|logout|channel_switcher|account_switcher|ServiceLogin|AccountChooser|SignOutOptions|AddSession)(\/|$)/i;
 
 const MAIL_LOGOUT_PATH_RE = /^\/mail\/(logout|u\/\d+\/logout)(\/|$)/i;
+
+const GENERIC_PATH_ACCOUNT_RE = /^((?:\/[^/]+)?\/u\/)(\d+)(?=\/|$)/;
 
 /**
  * True if `hostname` is an intermediate Google authentication/session-handoff
@@ -61,11 +76,18 @@ export function isAuthFlowHost(hostname) {
  * - Bare root `/` on path-prefixed primary services (e.g. `mail.google.com/`,
  *   `drive.google.com/`, `calendar.google.com/`), which Google would otherwise
  *   302-redirect to `/u/0/` before the user sees the page.
+ * - Optional generic fallback for any other non-excluded Google/YouTube host
+ *   when `allowGenericGoogleFallback` (global default) is enabled.
  *
  * @param {string} url
+ * @param {Object} [options]
+ * @param {boolean} [options.allowGenericGoogleFallback=false]
  * @returns {{domain: Object, isBareRoot: boolean, isGmailAlias: boolean}|null}
  */
-export function resolveDefaultOnlyDomain(url) {
+export function resolveDefaultOnlyDomain(
+	url,
+	{ allowGenericGoogleFallback = false } = {},
+) {
 	let parsed;
 	try {
 		parsed = new URL(url);
@@ -103,6 +125,26 @@ export function resolveDefaultOnlyDomain(url) {
 				isGmailAlias: false,
 			};
 		}
+	}
+
+	// Generic fallback for any other non-excluded *.google.com / *.youtube.com
+	// service when Global Default is enabled.
+	if (
+		allowGenericGoogleFallback &&
+		isGoogleHost(host) &&
+		!EXCLUDED_FALLBACK_HOSTS.has(host) &&
+		!GOOGLE_DOMAINS.some((d) => d.host === host && d.type === "excluded")
+	) {
+		return {
+			domain: {
+				host,
+				type: "query",
+				stripsParam: true,
+				isGenericFallback: true,
+			},
+			isBareRoot: false,
+			isGmailAlias: false,
+		};
 	}
 
 	return null;
@@ -161,6 +203,18 @@ export function isExplicitAccountSwitchUrl(url, domain) {
 			accountEmail: "",
 			reason: "path-account",
 		};
+	}
+
+	if (domain.isGenericFallback) {
+		const pathMatch = parsed.pathname.match(GENERIC_PATH_ACCOUNT_RE);
+		if (pathMatch) {
+			return {
+				explicit: true,
+				accountNum: parseInt(pathMatch[2], 10),
+				accountEmail: "",
+				reason: "path-account",
+			};
+		}
 	}
 
 	if (domain.type === "query") {
@@ -222,6 +276,18 @@ export function buildDefaultOnlyTargetUrl(
 		return `${parsed.origin}${match.domain.pathPrefix}/u/${accountNum}/${parsed.search}${parsed.hash}`;
 	}
 
+	if (match.domain.isGenericFallback) {
+		const pathMatch = parsed.pathname.match(GENERIC_PATH_ACCOUNT_RE);
+		if (pathMatch) {
+			if (parseInt(pathMatch[2], 10) === accountNum) return null;
+			parsed.pathname = parsed.pathname.replace(
+				GENERIC_PATH_ACCOUNT_RE,
+				`$1${accountNum}`,
+			);
+			return parsed.toString();
+		}
+	}
+
 	return buildAccountUrl(url, match.domain, accountNum, { force });
 }
 
@@ -233,13 +299,16 @@ export function buildDefaultOnlyTargetUrl(
  * @param {Object} settings - Full settings snapshot from storage
  * @param {Object} [options]
  * @param {number} [options.now=Date.now()] - Injectable clock for deterministic tests
+ * @param {boolean} [options.openedFromGoogleTab=false] - True when this tab was
+ *   opened from an existing Google tab (e.g. native account switcher opening a
+ *   new tab to /u/0/).
  * @returns {Promise<Object>} Result describing the action taken
  */
 export async function handleDefaultOnlyNavigation(
 	tabId,
 	url,
 	settings,
-	{ now = Date.now() } = {},
+	{ now = Date.now(), openedFromGoogleTab = false } = {},
 ) {
 	let parsed;
 	try {
@@ -266,7 +335,9 @@ export async function handleDefaultOnlyNavigation(
 		return { action: "preserved-auth-flow", fromSiteKey };
 	}
 
-	const match = resolveDefaultOnlyDomain(url);
+	const match = resolveDefaultOnlyDomain(url, {
+		allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+	});
 	if (!match) {
 		// Tab navigated away from Google services — clean up its context state
 		await cleanupTabState(tabId);
@@ -293,8 +364,21 @@ export async function handleDefaultOnlyNavigation(
 	const existing = getTabSiteContext(tabId, siteKey);
 	const explicitCheck = isExplicitAccountSwitchUrl(url, domain);
 
-	// 1. Explicit account URL or native switcher/auth endpoint
-	if (explicitCheck.explicit) {
+	// 1. Explicit account URL or native switcher/auth endpoint.
+	//    Exception: on a brand-new tab NOT opened from another Google tab,
+	//    Google's servers frequently 302-redirect bare path-based URLs
+	//    (mail.google.com/, one.google.com/, drive.google.com/, classroom...)
+	//    directly to /u/0/ before tabs.onUpdated fires. Treat that first /u/0/
+	//    hit as an uninitialized entry and redirect once to the preferred account.
+	const isFreshDefaultServerRedirect =
+		!existing?.initialized &&
+		!openedFromGoogleTab &&
+		!isFreshAuthReturn &&
+		explicitCheck.reason === "path-account" &&
+		explicitCheck.accountNum === 0 &&
+		target.accountNum !== 0;
+
+	if (explicitCheck.explicit && !isFreshDefaultServerRedirect) {
 		// If this navigation is the completion of our own initial redirect,
 		// clear redirectInProgress without marking it as a manual override.
 		if (
@@ -442,7 +526,9 @@ export async function handleDefaultOnlyNavigation(
  * @returns {Promise<boolean>} True if the tab was navigated to its preferred account
  */
 export async function resetTabOverride(tabId, url, settings) {
-	const match = resolveDefaultOnlyDomain(url);
+	const match = resolveDefaultOnlyDomain(url, {
+		allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+	});
 	if (!match) return false;
 
 	const target = resolvePreferredAccount(match.domain, settings);
@@ -497,7 +583,9 @@ export async function resetTabOverride(tabId, url, settings) {
  * @returns {Promise<Object|null>}
  */
 export async function getTabOverrideStatus(tabId, url, settings) {
-	const match = resolveDefaultOnlyDomain(url);
+	const match = resolveDefaultOnlyDomain(url, {
+		allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+	});
 	if (!match) return null;
 
 	const siteKey = getSiteKey(match.domain);
@@ -530,7 +618,9 @@ export async function restoreDefaultOnlyTabStates(settings) {
 		for (const tab of tabs) {
 			if (!tab.url || !tab.id) continue;
 
-			const match = resolveDefaultOnlyDomain(tab.url);
+			const match = resolveDefaultOnlyDomain(tab.url, {
+				allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+			});
 			if (!match) continue;
 
 			const target = resolvePreferredAccount(match.domain, settings);

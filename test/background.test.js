@@ -129,4 +129,55 @@ describe("background service worker integration", () => {
 		);
 		assert.equal(mock.tabUpdates.length, 0);
 	});
+
+	it("respects new tabs opened from a Google tab switcher while redirecting fresh /u/0/ tabs to Account B", async () => {
+		mock.localData.enabled = true;
+		mock.localData.mode = MODES.DEFAULT_ONLY;
+		mock.localData.globalAccountEnabled = true;
+		mock.localData.defaultAccount = 1;
+		mock.localData.defaultAccountEmail = "b@example.com";
+		mock.localData.accounts = [
+			{ index: 0, email: "a@example.com" },
+			{ index: 1, email: "b@example.com" },
+		];
+		mock.localData.siteSettings = {};
+
+		await loadBackground();
+
+		// Tab 30 opened fresh (no openerTabId) -> Google 302'd to /u/0/ -> redirects to /u/1/
+		await mock.events.tabsUpdated.emit(
+			30,
+			{ url: "https://mail.google.com/mail/u/0/#inbox" },
+			{ id: 30 },
+		);
+		assert.equal(mock.tabUpdates.length, 1);
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://mail.google.com/mail/u/1/#inbox",
+		);
+
+		// Tab 31 opened from Tab 30 (Gmail native switcher) -> stays on /u/0/
+		mock.tabsById[30] = {
+			id: 30,
+			url: "https://mail.google.com/mail/u/1/#inbox",
+		};
+		await mock.events.tabsUpdated.emit(
+			31,
+			{ url: "https://mail.google.com/mail/u/0/#inbox" },
+			{ id: 31, openerTabId: 30 },
+		);
+		assert.equal(mock.tabUpdates.length, 1);
+
+		// Tab 32 opens an unlisted Google service (Colab) -> redirects to Account B
+		await mock.events.tabsUpdated.emit(
+			32,
+			{ url: "https://colab.research.google.com/" },
+			{ id: 32 },
+		);
+		assert.equal(mock.tabUpdates.length, 2);
+		assert.equal(
+			mock.tabUpdates[1].url,
+			"https://colab.research.google.com/?authuser=1",
+		);
+	});
 });
