@@ -18,7 +18,8 @@
  * refreshes (install, cookie changes) never open tabs; they fall back to
  * the cached accounts instead.
  */
-import { LIST_ACCOUNTS_URL } from "./constants.js";
+import { reconcilePreferencesWithAccounts } from "./account-resolver.js";
+import { LIST_ACCOUNTS_URL, STORAGE_KEYS } from "./constants.js";
 import { mergeAccounts, parseAccounts } from "./parse-accounts.js";
 import { getStorage, setStorage } from "./storage.js";
 
@@ -185,9 +186,22 @@ export async function detectAndMergeAccounts(options) {
 		return null; // Signal that detection failed
 	}
 
-	const { accounts: existing = [] } = await getStorage("accounts");
-	const merged = mergeAccounts(detected, existing);
+	const stored = await getStorage([
+		STORAGE_KEYS.ACCOUNTS,
+		STORAGE_KEYS.SITE_SETTINGS,
+		STORAGE_KEYS.SITE_ACCOUNT_EMAILS,
+		STORAGE_KEYS.DEFAULT_ACCOUNT,
+		STORAGE_KEYS.DEFAULT_ACCOUNT_EMAIL,
+		STORAGE_KEYS.GLOBAL_ACCOUNT_ENABLED,
+	]);
+	const merged = mergeAccounts(detected, stored.accounts || []);
+	const reconciled = reconcilePreferencesWithAccounts(stored, merged);
 
-	await setStorage({ accounts: merged });
+	const payload = { [STORAGE_KEYS.ACCOUNTS]: merged };
+	if (reconciled.changed) {
+		Object.assign(payload, reconciled.updates);
+	}
+
+	await setStorage(payload);
 	return merged;
 }
