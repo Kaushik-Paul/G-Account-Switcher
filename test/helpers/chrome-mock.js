@@ -29,18 +29,53 @@ function makeArea(data, mock) {
 	};
 }
 
+function makeEvent() {
+	const listeners = [];
+	return {
+		addListener(fn) {
+			listeners.push(fn);
+		},
+		removeListener(fn) {
+			const idx = listeners.indexOf(fn);
+			if (idx !== -1) listeners.splice(idx, 1);
+		},
+		async emit(...args) {
+			const results = [];
+			for (const fn of [...listeners]) {
+				results.push(await fn(...args));
+			}
+			return results;
+		},
+		listeners,
+	};
+}
+
 export function installChrome({ withSession = true } = {}) {
 	const sessionData = {};
 
+	const events = {
+		cookiesChanged: makeEvent(),
+		storageChanged: makeEvent(),
+		tabsUpdated: makeEvent(),
+		tabsRemoved: makeEvent(),
+		runtimeMessage: makeEvent(),
+		runtimeInstalled: makeEvent(),
+	};
+
 	const mock = {
 		tabUpdates: [],
+		tabReloads: [],
 		openTabs: [],
+		tabsById: {},
+		messages: [],
+		badge: { text: "", color: "" },
 		failNextTabUpdate: false,
 		failStorageReads: false,
 		sessionGetDelay: 0,
 		sessionData,
 		localData: {},
 		syncData: {},
+		events,
 		dnr: {
 			rules: [],
 			inFlight: 0,
@@ -50,14 +85,45 @@ export function installChrome({ withSession = true } = {}) {
 	};
 
 	const chrome = {
-		runtime: {},
+		action: {
+			setBadgeText({ text }) {
+				mock.badge.text = text;
+			},
+			setBadgeBackgroundColor({ color }) {
+				mock.badge.color = color;
+			},
+		},
+		cookies: {
+			onChanged: events.cookiesChanged,
+		},
+		runtime: {
+			onMessage: events.runtimeMessage,
+			onInstalled: events.runtimeInstalled,
+			async sendMessage(msg) {
+				mock.messages.push(msg);
+			},
+		},
 		tabs: {
+			onUpdated: events.tabsUpdated,
+			onRemoved: events.tabsRemoved,
+			async get(tabId) {
+				if (tabId in mock.tabsById) return mock.tabsById[tabId];
+				const found = mock.openTabs.find((t) => t.id === tabId);
+				if (found) return found;
+				throw new Error(`No tab with id ${tabId}`);
+			},
+			async reload(tabId) {
+				mock.tabReloads.push(tabId);
+			},
 			async update(tabId, props) {
 				if (mock.failNextTabUpdate) {
 					mock.failNextTabUpdate = false;
 					throw new Error("No tab with id");
 				}
 				mock.tabUpdates.push({ tabId, ...props });
+				if (tabId in mock.tabsById && props.url) {
+					mock.tabsById[tabId] = { ...mock.tabsById[tabId], url: props.url };
+				}
 			},
 			async query() {
 				return mock.openTabs;
@@ -101,6 +167,7 @@ export function installChrome({ withSession = true } = {}) {
 	chrome.storage = {
 		local: makeArea(mock.localData, mock),
 		sync: makeArea(mock.syncData, mock),
+		onChanged: events.storageChanged,
 	};
 
 	if (withSession) {
