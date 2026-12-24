@@ -5,9 +5,11 @@
  * 1. On install/startup: load settings and apply declarativeNetRequest rules
  * 2. On storage change: regenerate rules and update badge
  * 3. In proactive mode: listen to tabs.onUpdated for bare Google URLs
- * 4. Handle messages from popup (detect accounts, etc.)
- * 5. Cookie-based automatic account list refresh
- * 6. Remove data older versions left in storage.sync on install/update
+ * 4. In default-only mode: listen to tabs.onUpdated for tab-aware default
+ *    redirection that respects manual account switches
+ * 5. Handle messages from popup (detect accounts, tab override status/reset)
+ * 6. Cookie-based automatic account list refresh
+ * 7. Remove data older versions left in storage.sync on install/update
  *
  * MV3 lifecycle: this worker is unloaded after ~30s of inactivity and woken
  * by the next event. Listeners are registered synchronously at top level (so
@@ -16,7 +18,13 @@
  */
 
 import { detectAndMergeAccounts } from "./lib/accounts.js";
-import { STORAGE_KEYS } from "./lib/constants.js";
+import { MODES, STORAGE_KEYS } from "./lib/constants.js";
+import {
+	getTabOverrideStatus,
+	handleDefaultOnlyNavigation,
+	resetTabOverride,
+	restoreDefaultOnlyTabStates,
+} from "./lib/default-only.js";
 import { isGoogleHost } from "./lib/domains.js";
 import {
 	applyForceSwitch,
@@ -49,7 +57,7 @@ const GOOGLE_AUTH_COOKIES = ["SID", "SSID", "HSID", "LSID", "ACCOUNT_CHOOSER"];
 // Debounce timer — Google sets multiple cookies at once during sign-in/out
 let cookieRefreshTimeout = null;
 
-chrome.cookies.onChanged.addListener(({ cookie, removed }) => {
+chrome.cookies.onChanged.addListener(({ cookie }) => {
 	// Only care about Google auth cookies
 	if (!isGoogleHost(cookie.domain)) return;
 	if (!GOOGLE_AUTH_COOKIES.includes(cookie.name)) return;
@@ -81,12 +89,13 @@ async function initialize() {
 		await settingsReady;
 		if (!currentSettings) return;
 
-		// Apply declarativeNetRequest rules
+		// Apply declarativeNetRequest rules (cleared automatically in default-only mode)
 		await applyRules(
 			currentSettings.defaultAccount,
 			currentSettings.siteSettings,
 			currentSettings.enabled,
 			currentSettings.globalAccountEnabled,
+			currentSettings.mode,
 		);
 
 		// Update badge
@@ -122,6 +131,17 @@ function updateBadge(settings) {
 }
 
 /**
+ * True when the ordered list of account identities (index + email) changed.
+ */
+function accountsIdentityChanged(oldAccounts, newAccounts) {
+	const serialize = (list) =>
+		(Array.isArray(list) ? list : [])
+			.map((a) => `${a?.index}:${(a?.email || "").toLowerCase()}`)
+			.join("|");
+	return serialize(oldAccounts) !== serialize(newAccounts);
+}
+
+/**
  * Handle storage changes — re-apply rules when relevant settings change.
  */
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
@@ -130,19 +150,29 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 	const relevantKeys = [
 		STORAGE_KEYS.ENABLED,
 		STORAGE_KEYS.DEFAULT_ACCOUNT,
+		STORAGE_KEYS.DEFAULT_ACCOUNT_EMAIL,
 		STORAGE_KEYS.GLOBAL_ACCOUNT_ENABLED,
 		STORAGE_KEYS.SITE_SETTINGS,
+		STORAGE_KEYS.SITE_ACCOUNT_EMAILS,
 		STORAGE_KEYS.MODE,
 	];
 
 	const hasRelevantChange = relevantKeys.some((key) => key in changes);
-	if (!hasRelevantChange && !(STORAGE_KEYS.ACCOUNTS in changes)) return;
+	const accountsChanged = STORAGE_KEYS.ACCOUNTS in changes;
+	if (!hasRelevantChange && !accountsChanged) return;
 
 	// Detect enabled transition (false → true) BEFORE updating currentSettings
 	const wasJustEnabled =
 		STORAGE_KEYS.ENABLED in changes &&
 		changes[STORAGE_KEYS.ENABLED].newValue === true &&
 		changes[STORAGE_KEYS.ENABLED].oldValue === false;
+
+	const didAccountsShift =
+		accountsChanged &&
+		accountsIdentityChanged(
+			changes[STORAGE_KEYS.ACCOUNTS].oldValue,
+			changes[STORAGE_KEYS.ACCOUNTS].newValue,
+		);
 
 	// Reload all settings
 	currentSettings = await getAllSettings();
@@ -155,20 +185,24 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 				currentSettings.siteSettings,
 				currentSettings.enabled,
 				currentSettings.globalAccountEnabled,
+				currentSettings.mode,
 			);
 		} catch (error) {
 			console.error("[G-Account Switcher] Could not apply rules:", error);
 		}
 		updateBadge(currentSettings);
-		// Clear global state tracker so that new target accounts are instantly resynced
+		// Clear global state tracker so that new target accounts / mode apply cleanly
 		clearSyncedState();
 		// Broadcast that rules have updated so popup can refresh tabs safely
 		chrome.runtime.sendMessage({ type: "rulesUpdated" }).catch(() => {});
+	} else if (didAccountsShift) {
+		// Accounts were added, removed, or reordered — clear stale tab state
+		clearSyncedState();
 	}
 
 	// When re-enabled in proactive mode, redirect the active tab immediately
 	// so the user doesn't need to open a new tab for rules to take effect.
-	if (wasJustEnabled && currentSettings.mode === "proactive") {
+	if (wasJustEnabled && currentSettings.mode === MODES.PROACTIVE) {
 		try {
 			const [activeTab] = await chrome.tabs.query({
 				active: true,
@@ -190,7 +224,7 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 });
 
 /**
- * Proactive mode: listen to tab navigations.
+ * Tab navigation listener for Proactive and Default Only modes.
  */
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, _tab) => {
 	// Only act on actual URL changes (new navigations, link clicks, pushState).
@@ -201,22 +235,26 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, _tab) => {
 
 	// A worker woken by this very event may not have loaded settings yet
 	await settingsReady;
-	if (!currentSettings) return;
+	if (!currentSettings?.enabled) return;
 
-	// Skip if disabled or not in proactive mode
-	if (!currentSettings.enabled || currentSettings.mode !== "proactive") return;
+	if (currentSettings.mode === MODES.PROACTIVE) {
+		await handleProactiveRedirect(
+			tabId,
+			url,
+			currentSettings.defaultAccount,
+			currentSettings.siteSettings,
+			currentSettings.globalAccountEnabled,
+		);
+		return;
+	}
 
-	await handleProactiveRedirect(
-		tabId,
-		url,
-		currentSettings.defaultAccount,
-		currentSettings.siteSettings,
-		currentSettings.globalAccountEnabled,
-	);
+	if (currentSettings.mode === MODES.DEFAULT_ONLY) {
+		await handleDefaultOnlyNavigation(tabId, url, currentSettings);
+	}
 });
 
 /**
- * Clean up per-tab synced state when a tab is closed.
+ * Clean up per-tab state when a tab is closed.
  */
 chrome.tabs.onRemoved.addListener((tabId) => {
 	cleanupTab(tabId);
@@ -245,6 +283,38 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 		return true;
 	}
 
+	if (message.type === "getTabContext") {
+		(async () => {
+			await settingsReady;
+			const settings = currentSettings || (await getAllSettings());
+			if (!message.tabId) return null;
+			const tab = await chrome.tabs.get(message.tabId);
+			if (!tab?.url) return null;
+			return getTabOverrideStatus(message.tabId, tab.url, settings);
+		})()
+			.then((status) => sendResponse({ success: true, status }))
+			.catch((error) => sendResponse({ success: false, error: error.message }));
+		return true;
+	}
+
+	if (message.type === "resetTabOverride") {
+		(async () => {
+			await settingsReady;
+			const settings = currentSettings || (await getAllSettings());
+			if (!message.tabId) return false;
+			const tab = await chrome.tabs.get(message.tabId);
+			if (!tab?.url) return false;
+			const switched = await resetTabOverride(message.tabId, tab.url, settings);
+			if (!switched) {
+				await chrome.tabs.reload(message.tabId).catch(() => {});
+			}
+			return true;
+		})()
+			.then((ok) => sendResponse({ success: ok }))
+			.catch((error) => sendResponse({ success: false, error: error.message }));
+		return true;
+	}
+
 	if (message.type === "refreshTab") {
 		if (message.tabId) {
 			chrome.tabs
@@ -254,14 +324,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 						chrome.tabs.reload(message.tabId).catch(() => {});
 						return;
 					}
+					await settingsReady;
 					const settings = currentSettings || (await getAllSettings());
-					const switched = await applyForceSwitch(
-						message.tabId,
-						tab.url,
-						settings.defaultAccount,
-						settings.siteSettings || {},
-						settings.globalAccountEnabled || false,
-					);
+					const switched =
+						settings.mode === MODES.DEFAULT_ONLY
+							? await resetTabOverride(message.tabId, tab.url, settings)
+							: await applyForceSwitch(
+									message.tabId,
+									tab.url,
+									settings.defaultAccount,
+									settings.siteSettings || {},
+									settings.globalAccountEnabled || false,
+								);
 					if (!switched) {
 						chrome.tabs.reload(message.tabId).catch(() => {});
 					}
@@ -289,16 +363,18 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 	await initialize();
 
 	// The per-tab tracker starts empty after an install or update. Mark the
-	// Google tabs that are already open as synced so they are not redirected
+	// Google tabs that are already open as initialized so they are not redirected
 	// (and lose their place) on their next navigation.
 	if (details.reason === "install" || details.reason === "update") {
 		const settings = await getAllSettings();
-		if (settings.enabled && settings.mode === "proactive") {
+		if (settings.enabled && settings.mode === MODES.PROACTIVE) {
 			await restoreTabSyncStates(
 				settings.defaultAccount,
 				settings.siteSettings,
 				settings.globalAccountEnabled,
 			);
+		} else if (settings.enabled && settings.mode === MODES.DEFAULT_ONLY) {
+			await restoreDefaultOnlyTabStates(settings);
 		}
 	}
 });
