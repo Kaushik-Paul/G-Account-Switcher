@@ -199,6 +199,15 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 		updateBadge(currentSettings);
 		// Clear global state tracker so that new target accounts / mode apply cleanly
 		clearSyncedState();
+		// In Default Only mode, keep already-open Google tabs marked initialized
+		// so editing settings in the popup (e.g. selecting Last used on GCP Console)
+		// does not cause the active tab to be hijacked on its next navigation.
+		if (
+			currentSettings.enabled &&
+			currentSettings.mode === MODES.DEFAULT_ONLY
+		) {
+			await restoreDefaultOnlyTabStates(currentSettings);
+		}
 		// Broadcast that rules have updated so popup can refresh tabs safely
 		chrome.runtime.sendMessage({ type: "rulesUpdated" }).catch(() => {});
 	} else if (didAccountsShift) {
