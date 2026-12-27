@@ -66,8 +66,8 @@ export const GOOGLE_DOMAINS = [
 	{ host: "aistudio.google.com", type: "path", pathPrefix: "" },
 	{ host: "gemini.google.com", type: "path", pathPrefix: "" },
 
-	// Developer & Cloud
-	{ host: "console.cloud.google.com", type: "path", pathPrefix: "" },
+	// Developer & Cloud (uses ?authuser=X in query string)
+	{ host: "console.cloud.google.com", type: "query" },
 
 	// Play Store (uses ?authuser=X, strips it after load like YouTube)
 	{ host: "play.google.com", type: "query", stripsParam: true },
@@ -197,6 +197,7 @@ export const STORAGE_DEFAULTS = {
 	accounts: [], // [{ index: 0, email: '', label: '' }, ...]
 	siteSettings: {}, // { 'www.youtube.com': 2, 'mail.google.com': 0, ... }
 	siteAccountEmails: {}, // { 'www.youtube.com': 'user@example.com', ... }
+	siteLastUsedAccounts: {}, // { 'docs.google.com': { index: 2, email: 'user@example.com' }, ... }
 };
 
 /**
@@ -211,6 +212,7 @@ export const STORAGE_KEYS = {
 	ACCOUNTS: "accounts",
 	SITE_SETTINGS: "siteSettings",
 	SITE_ACCOUNT_EMAILS: "siteAccountEmails",
+	SITE_LAST_USED_ACCOUNTS: "siteLastUsedAccounts",
 };
 
 /**
@@ -224,6 +226,12 @@ export const MAX_ACCOUNT_INDEX = 9;
  * and proactive mode skips the redirect.
  */
 export const SITE_DISABLED = -1;
+
+/**
+ * Sentinel value for per-site settings meaning "remember and reuse the last
+ * account manually selected on this site". Scoped strictly to that site key.
+ */
+export const SITE_LAST_USED = -2;
 
 /**
  * URL for the Google ListAccounts endpoint.

@@ -19,11 +19,12 @@
  * explicit means no two overlapping rules ever tie, so the result never
  * depends on rule ordering or on a browser's tie-breaking.
  */
+import { getSiteSettingEntry } from "./account-resolver.js";
 import {
 	GOOGLE_DOMAINS,
-	getSiteKey,
 	MODES,
 	SITE_DISABLED,
+	SITE_LAST_USED,
 } from "./constants.js";
 
 const GLOBAL_RULE_BASE = 1;
@@ -253,13 +254,15 @@ export function generateRules(
 			continue;
 		}
 
-		const key = getSiteKey(domain);
-		const hasSiteSetting = key in siteSettings;
-		const siteValue = hasSiteSetting ? siteSettings[key] : undefined;
+		const siteEntry = getSiteSettingEntry(domain, siteSettings);
+		const hasSiteSetting = siteEntry !== null;
+		const siteValue = siteEntry?.value;
 
-		// If site setting is SITE_DISABLED, skip rule generation for this domain
-		// (no redirect rule = no account rewriting = Google's default behavior)
-		if (siteValue === SITE_DISABLED) {
+		// Skip rule generation for disabled or last-used sites:
+		// - SITE_DISABLED: no account rewriting at all
+		// - SITE_LAST_USED: explicit switches must not be hijacked by DNR;
+		//   tab-aware navigation applies the remembered account instead
+		if (siteValue === SITE_DISABLED || siteValue === SITE_LAST_USED) {
 			continue;
 		}
 
@@ -343,8 +346,8 @@ export function generateRules(
 
 	// Special-case: gmail.com → mail.google.com/mail/u/X/
 	const gmailSetting = siteSettings["mail.google.com"];
-	if (gmailSetting === SITE_DISABLED) {
-		// Skip gmail redirect rules if mail.google.com is disabled
+	if (gmailSetting === SITE_DISABLED || gmailSetting === SITE_LAST_USED) {
+		// Skip gmail redirect rules if mail.google.com is disabled or last-used
 	} else if (gmailSetting !== undefined) {
 		// Use per-site setting for gmail
 		rules.push(...buildGmailRedirectRules(gmailSetting));
