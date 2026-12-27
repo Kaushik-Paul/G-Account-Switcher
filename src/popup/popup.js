@@ -195,6 +195,7 @@ function renderCurrentSiteOverride() {
 	if (
 		currentSettings.mode === MODES.DEFAULT_ONLY &&
 		currentTabContext?.configured &&
+		!currentTabContext?.isLastUsed &&
 		currentTabContext?.hasManualOverride
 	) {
 		const active = currentTabContext.context?.activeAccount;

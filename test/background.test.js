@@ -405,4 +405,100 @@ describe("background service worker integration", () => {
 			"https://console.cloud.google.com/?authuser=0",
 		);
 	});
+
+	it("overrides Google Search's outgoing ?authuser=1 when clicking into a site with Last Used or pinned account", async () => {
+		mock.localData.enabled = true;
+		mock.localData.mode = MODES.DEFAULT_ONLY;
+		mock.localData.globalAccountEnabled = true;
+		mock.localData.defaultAccount = 1;
+		mock.localData.defaultAccountEmail = "b@example.com";
+		mock.localData.accounts = [
+			{ index: 0, email: "a@example.com" },
+			{ index: 1, email: "b@example.com" },
+		];
+		mock.localData.siteSettings = {
+			"cloud.google.com": SITE_LAST_USED,
+			"console.cloud.google.com": 0,
+		};
+		mock.localData.siteAccountEmails = {
+			"console.cloud.google.com": "a@example.com",
+		};
+		mock.localData.siteLastUsedAccounts = {
+			"cloud.google.com": { index: 1, email: "b@example.com" },
+		};
+
+		await loadBackground();
+
+		// 1. User is on cloud.google.com and switches via Google switcher to Account 0
+		await mock.events.tabsUpdated.emit(
+			70,
+			{ url: "https://cloud.google.com/?authuser=0&pageId=none" },
+			{ id: 70 },
+		);
+		assert.deepEqual(mock.localData.siteLastUsedAccounts["cloud.google.com"], {
+			index: 0,
+			email: "a@example.com",
+		});
+
+		// 2. User returns to Google Search (signed in as Account 1) and clicks the
+		//    search result link `https://cloud.google.com/?authuser=1` in the same tab
+		await mock.events.tabsUpdated.emit(
+			71,
+			{ url: "https://www.google.com/search?q=gcp" },
+			{ id: 71 },
+		);
+		mock.tabUpdates.length = 0;
+
+		await mock.events.tabsUpdated.emit(
+			71,
+			{ url: "https://cloud.google.com/?authuser=1" },
+			{ id: 71 },
+		);
+		// Must rewrite Search's ?authuser=1 to cloud.google.com's Last Used Account 0
+		// AND must NOT overwrite siteLastUsedAccounts["cloud.google.com"] back to 1!
+		assert.equal(mock.tabUpdates.length, 1);
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://cloud.google.com/?authuser=0",
+		);
+		assert.deepEqual(mock.localData.siteLastUsedAccounts["cloud.google.com"], {
+			index: 0,
+			email: "a@example.com",
+		});
+
+		// 3. Ctrl+Click from Google Search into a new tab for cloud.google.com/?authuser=1
+		//    must neither clobber Last Used on tabs.onCreated nor stay on Account 1
+		mock.tabsById[72] = { id: 72, url: "https://www.google.com/search?q=gcp" };
+		await mock.events.tabsCreated.emit({
+			id: 73,
+			openerTabId: 72,
+			pendingUrl: "https://cloud.google.com/?authuser=1",
+		});
+		assert.deepEqual(mock.localData.siteLastUsedAccounts["cloud.google.com"], {
+			index: 0,
+			email: "a@example.com",
+		});
+		await mock.events.tabsUpdated.emit(
+			73,
+			{ url: "https://cloud.google.com/?authuser=1" },
+			{ id: 73, openerTabId: 72 },
+		);
+		assert.equal(mock.tabUpdates.length, 2);
+		assert.equal(
+			mock.tabUpdates[1].url,
+			"https://cloud.google.com/?authuser=0",
+		);
+
+		// 4. Clicking Console from Google Search (?authuser=1) opens pinned Account 0
+		await mock.events.tabsUpdated.emit(
+			74,
+			{ url: "https://console.cloud.google.com/?authuser=1" },
+			{ id: 74, openerTabId: 72 },
+		);
+		assert.equal(mock.tabUpdates.length, 3);
+		assert.equal(
+			mock.tabUpdates[2].url,
+			"https://console.cloud.google.com/?authuser=0",
+		);
+	});
 });

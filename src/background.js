@@ -23,6 +23,7 @@ import {
 } from "./lib/accounts.js";
 import { MODES, STORAGE_KEYS } from "./lib/constants.js";
 import {
+	getGoogleSiteKeyFromUrl,
 	getTabOverrideStatus,
 	handleDefaultOnlyNavigation,
 	recordLastUsedFromPendingUrl,
@@ -239,6 +240,24 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 	}
 });
 
+async function getOpenerGoogleContext(openerTabId) {
+	if (openerTabId === undefined) {
+		return { openedFromGoogleTab: false, openerSiteKey: null };
+	}
+	try {
+		const opener = await chrome.tabs.get(openerTabId);
+		if (opener?.url) {
+			return {
+				openedFromGoogleTab: isGoogleHost(new URL(opener.url).hostname),
+				openerSiteKey: getGoogleSiteKeyFromUrl(opener.url),
+			};
+		}
+	} catch {
+		/* opener tab may already be closed */
+	}
+	return { openedFromGoogleTab: false, openerSiteKey: null };
+}
+
 /**
  * Capture explicit account switches from newly opened tabs' pendingUrl before
  * Google's server-side 302 strips `?authuser=` or `/u/N/`.
@@ -250,20 +269,13 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 	await settingsReady;
 	if (!currentSettings?.enabled) return;
 
-	let openedFromGoogleTab = false;
-	if (tab.openerTabId !== undefined) {
-		try {
-			const opener = await chrome.tabs.get(tab.openerTabId);
-			if (opener?.url) {
-				openedFromGoogleTab = isGoogleHost(new URL(opener.url).hostname);
-			}
-		} catch {
-			/* opener tab may already be closed */
-		}
-	}
+	const { openedFromGoogleTab, openerSiteKey } = await getOpenerGoogleContext(
+		tab.openerTabId,
+	);
 
 	await recordLastUsedFromPendingUrl(tab.id, initialUrl, currentSettings, {
 		openedFromGoogleTab,
+		openerSiteKey,
 	});
 });
 
@@ -305,19 +317,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 	}
 
 	if (currentSettings.mode === MODES.DEFAULT_ONLY) {
-		let openedFromGoogleTab = false;
-		if (tab?.openerTabId !== undefined) {
-			try {
-				const opener = await chrome.tabs.get(tab.openerTabId);
-				if (opener?.url) {
-					openedFromGoogleTab = isGoogleHost(new URL(opener.url).hostname);
-				}
-			} catch {
-				/* opener tab may already be closed */
-			}
-		}
+		const { openedFromGoogleTab, openerSiteKey } = await getOpenerGoogleContext(
+			tab?.openerTabId,
+		);
 		await handleDefaultOnlyNavigation(tabId, url, currentSettings, {
 			openedFromGoogleTab,
+			openerSiteKey,
 		});
 	}
 });

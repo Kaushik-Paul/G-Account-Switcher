@@ -346,6 +346,10 @@ body {
 	border-top: 1px solid var(--border);
 }
 
+.current-site-override.hidden {
+	display: none;
+}
+
 .override-text {
 	font-size: 11px;
 	color: var(--text-secondary);
