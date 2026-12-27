@@ -307,4 +307,102 @@ describe("background service worker integration", () => {
 			email: "a@example.com",
 		});
 	});
+
+	it("preserves open GCP Console tab after enabling Last Used and remembers switch from Account B to Account A", async () => {
+		mock.localData.enabled = true;
+		mock.localData.mode = MODES.DEFAULT_ONLY;
+		mock.localData.globalAccountEnabled = true;
+		mock.localData.defaultAccount = 1;
+		mock.localData.defaultAccountEmail = "b@example.com";
+		mock.localData.accounts = [
+			{ index: 0, email: "a@example.com" },
+			{ index: 1, email: "b@example.com" },
+		];
+		mock.localData.siteSettings = {};
+
+		await loadBackground();
+
+		// 1. User opens GCP Console -> redirected to Global Default Account B
+		await mock.events.tabsUpdated.emit(
+			60,
+			{ url: "https://console.cloud.google.com/" },
+			{ id: 60 },
+		);
+		assert.equal(mock.tabUpdates.length, 1);
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://console.cloud.google.com/?authuser=1",
+		);
+		mock.openTabs = [
+			{
+				id: 60,
+				url: "https://console.cloud.google.com/welcome?project=demo",
+			},
+		];
+
+		// 2. User clicks Last Used in popup -> seeds Account B & fires storage.onChanged
+		mock.localData.siteSettings = {
+			"console.cloud.google.com": SITE_LAST_USED,
+		};
+		mock.localData.siteLastUsedAccounts = {
+			"console.cloud.google.com": { index: 1, email: "b@example.com" },
+		};
+		await mock.events.storageChanged.emit(
+			{
+				siteSettings: {
+					oldValue: {},
+					newValue: { "console.cloud.google.com": SITE_LAST_USED },
+				},
+				siteLastUsedAccounts: {
+					oldValue: {},
+					newValue: {
+						"console.cloud.google.com": { index: 1, email: "b@example.com" },
+					},
+				},
+			},
+			"local",
+		);
+
+		// 3. User switches from Account B to Account A inside GCP Console; even if
+		//    GCP strips ?authuser=0 to a bare URL, Tab 60 must NOT be hijacked back to B!
+		await mock.events.tabsUpdated.emit(
+			60,
+			{ url: "https://console.cloud.google.com/welcome" },
+			{ id: 60 },
+		);
+		assert.equal(mock.tabUpdates.length, 1);
+
+		// 4. Page completes loading as Account A (top frame wins over any subframe)
+		mock.scriptResultsByTab[60] = [
+			{
+				frameId: 1,
+				result: { email: "", index: 1, isTopFrame: false },
+			},
+			{
+				frameId: 0,
+				result: { email: "a@example.com", index: null, isTopFrame: true },
+			},
+		];
+		await mock.events.tabsUpdated.emit(
+			60,
+			{ status: "complete" },
+			{ id: 60, url: "https://console.cloud.google.com/welcome" },
+		);
+		assert.deepEqual(
+			mock.localData.siteLastUsedAccounts["console.cloud.google.com"],
+			{ index: 0, email: "a@example.com" },
+		);
+
+		// 5. Re-opening GCP Console in a fresh Tab 61 opens in Account A (index 0), NOT Account B!
+		await mock.events.tabsUpdated.emit(
+			61,
+			{ url: "https://console.cloud.google.com/" },
+			{ id: 61 },
+		);
+		assert.equal(mock.tabUpdates.length, 2);
+		assert.equal(
+			mock.tabUpdates[1].url,
+			"https://console.cloud.google.com/?authuser=0",
+		);
+	});
 });

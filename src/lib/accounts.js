@@ -20,6 +20,7 @@
  */
 import {
 	buildLastUsedRecord,
+	normalizeEmail,
 	reconcilePreferencesWithAccounts,
 } from "./account-resolver.js";
 import { LIST_ACCOUNTS_URL, STORAGE_KEYS } from "./constants.js";
@@ -179,67 +180,180 @@ export async function detectAccounts({ allowTabCreation = false } = {}) {
 /**
  * Injected into a Google page (all frames) to detect which Google account is
  * currently active in the Google One Bar, even when the service stripped
- * `?authuser=` or `/u/N/` from the URL (e.g. Docs, Sheets, Slides, Cloud).
+ * `?authuser=` or `/u/N/` from the URL (e.g. GCP Console, Docs, Sheets, Cloud).
  *
  * Strictly read-only, zero network requests, and self-contained (no closures).
+ * Retries briefly for late-mounting SPAs (e.g. Angular Pantheon on GCP Console)
+ * and returns immediately as soon as the active account is detected.
+ *
+ * @param {string[]} knownEmails - Normalized known account emails
  */
-function detectActiveAccountInPage() {
+async function detectActiveAccountInPage(knownEmails = []) {
 	const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
-	let email = "";
-	let index = null;
-
-	// 1. Google One Bar widget iframe URL often carries `/u/N/` directly
-	//    (e.g. https://ogs.google.com/u/2/widget/account?...).
-	try {
-		if (location.hostname === "ogs.google.com") {
-			const m = location.pathname.match(/^\/u\/(\d+)(?=\/|$)/);
-			if (m) index = parseInt(m[1], 10);
-		}
-	} catch {}
-
-	// 2. Google One Bar account button (Docs, Sheets, Slides, Drive, Gmail,
-	//    Cloud, Cloud Console, Calendar, Search, Maps, etc.).
-	try {
-		const candidates = document.querySelectorAll(
-			'a[href*="SignOutOptions"], a[aria-label*="Google Account"], button[aria-label*="Google Account"], [role="button"][aria-label*="Google Account"]',
-		);
-		for (const el of candidates) {
-			const sources = [
-				el.getAttribute("aria-label"),
-				el.getAttribute("title"),
-				el.textContent,
-			];
-			for (const src of sources) {
-				if (!src) continue;
-				const m = src.match(EMAIL_RE);
-				if (m) {
-					email = m[0].toLowerCase();
-					break;
-				}
-			}
-			if (email) break;
-		}
-	} catch {}
-
-	// 3. Fallback: inspect authuser query param on SignOutOptions link
-	if (!email && index === null) {
+	const isTopFrame = (() => {
 		try {
-			const signOutLink = document.querySelector('a[href*="SignOutOptions"]');
-			const href = signOutLink?.getAttribute("href");
-			if (href) {
-				const u = new URL(href, location.href);
-				const au = u.searchParams.get("authuser");
-				if (au && /^\d+$/.test(au)) {
-					index = parseInt(au, 10);
-				} else if (au && EMAIL_RE.test(au)) {
-					email = au.match(EMAIL_RE)[0].toLowerCase();
-				}
+			return window === window.top;
+		} catch {
+			return false;
+		}
+	})();
+
+	// In subframes, ONLY trust the `ogs.google.com/u/N/` iframe URL itself.
+	// Never scrape emails inside account-picker subframes (which list ALL
+	// signed-in accounts, not only the active one).
+	if (!isTopFrame) {
+		try {
+			if (location.hostname === "ogs.google.com") {
+				const m = location.pathname.match(/^\/u\/(\d+)(?=\/|$)/);
+				if (m)
+					return { email: "", index: parseInt(m[1], 10), isTopFrame: false };
 			}
 		} catch {}
+		return null;
 	}
 
-	if (!email && index === null) return null;
-	return { email, index };
+	const knownSet = new Set(
+		Array.isArray(knownEmails)
+			? knownEmails.map((e) => String(e || "").toLowerCase()).filter(Boolean)
+			: [],
+	);
+
+	function collectRoots() {
+		const roots = [document];
+		const visited = new Set([document]);
+		const queue = [document];
+		while (queue.length > 0 && roots.length < 40) {
+			const root = queue.shift();
+			let els;
+			try {
+				els = root.querySelectorAll("*");
+			} catch {
+				continue;
+			}
+			for (const el of els) {
+				if (el.shadowRoot && !visited.has(el.shadowRoot)) {
+					visited.add(el.shadowRoot);
+					roots.push(el.shadowRoot);
+					queue.push(el.shadowRoot);
+				}
+			}
+		}
+		return roots;
+	}
+
+	function scanOnce() {
+		const roots = collectRoots();
+
+		// 1. Exact Google One Bar selectors (Docs, Sheets, Drive, Gmail, Cloud,
+		//    GCP Console, Calendar, Search, Maps, etc.).
+		for (const root of roots) {
+			try {
+				const candidates = root.querySelectorAll(
+					'a[href*="SignOutOptions"], a[aria-label*="Google Account"], button[aria-label*="Google Account"], [role="button"][aria-label*="Google Account"]',
+				);
+				for (const el of candidates) {
+					const sources = [
+						el.getAttribute("aria-label"),
+						el.getAttribute("title"),
+						el.getAttribute("data-tooltip"),
+					];
+					for (const src of sources) {
+						if (!src) continue;
+						const m = src.match(EMAIL_RE);
+						if (m) {
+							return {
+								email: m[0].toLowerCase(),
+								index: null,
+								isTopFrame: true,
+							};
+						}
+					}
+				}
+			} catch {}
+		}
+
+		// 2. Top-banner fallback (< 140px from top of viewport): check interactive
+		//    avatar controls against known account emails (catches custom headers
+		//    such as GCP Console's Angular platform bar).
+		if (knownSet.size > 0) {
+			for (const root of roots) {
+				try {
+					const controls = root.querySelectorAll(
+						'a[aria-label], button[aria-label], [role="button"][aria-label], a[title], button[title], img[alt], [data-tooltip]',
+					);
+					for (const el of controls) {
+						const rect = el.getBoundingClientRect?.();
+						if (
+							!rect ||
+							rect.height === 0 ||
+							rect.top < -10 ||
+							rect.top > 140
+						) {
+							continue;
+						}
+						const sources = [
+							el.getAttribute("aria-label"),
+							el.getAttribute("title"),
+							el.getAttribute("alt"),
+							el.getAttribute("data-tooltip"),
+						];
+						for (const src of sources) {
+							if (!src) continue;
+							const matches = src.match(
+								/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,
+							);
+							if (!matches) continue;
+							for (const candidate of matches) {
+								const lower = candidate.toLowerCase();
+								if (knownSet.has(lower)) {
+									return { email: lower, index: null, isTopFrame: true };
+								}
+							}
+						}
+					}
+				} catch {}
+			}
+		}
+
+		// 3. Fallback: inspect authuser query param on SignOutOptions link
+		for (const root of roots) {
+			try {
+				const signOutLink = root.querySelector('a[href*="SignOutOptions"]');
+				const href = signOutLink?.getAttribute("href");
+				if (href) {
+					const u = new URL(href, location.href);
+					const au = u.searchParams.get("authuser");
+					if (au && /^\d+$/.test(au)) {
+						return {
+							email: "",
+							index: parseInt(au, 10),
+							isTopFrame: true,
+						};
+					}
+					if (au && EMAIL_RE.test(au)) {
+						return {
+							email: au.match(EMAIL_RE)[0].toLowerCase(),
+							index: null,
+							isTopFrame: true,
+						};
+					}
+				}
+			} catch {}
+		}
+
+		return null;
+	}
+
+	// Retry delays for late-mounting SPAs (e.g. GCP Console Angular shell)
+	const delays = [0, 500, 1000, 1500, 1500];
+	for (const delay of delays) {
+		if (delay > 0) {
+			await new Promise((resolve) => setTimeout(resolve, delay));
+		}
+		const hit = scanOnce();
+		if (hit) return hit;
+	}
+	return null;
 }
 
 /**
@@ -253,31 +367,48 @@ function detectActiveAccountInPage() {
 export async function detectActiveTabAccount(tabId, accounts = []) {
 	if (!tabId || !chrome.scripting?.executeScript) return null;
 	try {
+		const knownEmails = (accounts || [])
+			.map((a) => normalizeEmail(a?.email))
+			.filter(Boolean);
 		const results = await chrome.scripting.executeScript({
 			target: { tabId, allFrames: true },
 			func: detectActiveAccountInPage,
+			args: [knownEmails],
 		});
 		if (!Array.isArray(results)) return null;
 
-		let foundEmail = "";
-		let foundIndex = null;
+		let topEmail = "";
+		let topIndex = null;
+		let subEmail = "";
+		let subIndex = null;
 
 		for (const frame of results) {
 			const res = frame?.result;
 			if (!res) continue;
-			if (!foundEmail && res.email) foundEmail = res.email;
-			if (foundIndex === null && Number.isInteger(res.index)) {
-				foundIndex = res.index;
+			const isTop = res.isTopFrame === true || frame.frameId === 0;
+			if (isTop) {
+				if (!topEmail && res.email) topEmail = res.email;
+				if (topIndex === null && Number.isInteger(res.index)) {
+					topIndex = res.index;
+				}
+			} else {
+				if (!subEmail && res.email) subEmail = res.email;
+				if (subIndex === null && Number.isInteger(res.index)) {
+					subIndex = res.index;
+				}
 			}
 		}
 
-		// Prefer resolving by email when present (immune to index reordering)
-		if (foundEmail) {
-			const byEmail = buildLastUsedRecord(null, foundEmail, accounts);
+		// Prefer main-frame email, then main-frame index, then subframe (ogs.google.com/u/N/)
+		const preferredEmail = topEmail || subEmail;
+		const preferredIndex = topIndex !== null ? topIndex : subIndex;
+
+		if (preferredEmail) {
+			const byEmail = buildLastUsedRecord(null, preferredEmail, accounts);
 			if (byEmail) return byEmail;
 		}
-		if (foundIndex !== null) {
-			return buildLastUsedRecord(foundIndex, foundEmail, accounts);
+		if (preferredIndex !== null) {
+			return buildLastUsedRecord(preferredIndex, preferredEmail, accounts);
 		}
 		return null;
 	} catch {

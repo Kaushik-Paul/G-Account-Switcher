@@ -1401,4 +1401,18 @@ async function initPopup() {
 	}
 }
 
+// Live-update popup when background updates per-site Last Used records
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+	if (areaName !== "local") return;
+	if (STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS in changes) {
+		currentSettings.siteLastUsedAccounts =
+			changes[STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS].newValue || {};
+		renderCurrentSite();
+		renderSiteSettings(
+			currentSettings.siteSettings || {},
+			currentSettings.accounts || [],
+		);
+	}
+});
+
 initPopup();

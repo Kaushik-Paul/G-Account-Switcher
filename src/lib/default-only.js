@@ -318,9 +318,9 @@ export function isExplicitAccountSwitchUrl(url, domain) {
 			};
 		}
 
-		// Docs suite apps (and other prefixed query domains) also accept /u/N/
-		// right after their pathPrefix when switching via Google's account picker
-		// (e.g. https://docs.google.com/document/u/2/).
+		// Docs suite apps (and other query domains like Cloud Console) can also
+		// carry `/u/N/` in their path when switching via Google's account picker
+		// (e.g. https://docs.google.com/document/u/2/ or /u/0/...).
 		const prefixedPathNum = extractPrefixedPathAccount(parsed, domain);
 		if (prefixedPathNum !== null) {
 			return {
@@ -329,6 +329,37 @@ export function isExplicitAccountSwitchUrl(url, domain) {
 				accountEmail: "",
 				reason: "path-account",
 			};
+		}
+		if (!domain.pathPrefix) {
+			const rootPathMatch = parsed.pathname.match(/^\/u\/(\d+)(?=\/|$)/);
+			if (rootPathMatch) {
+				return {
+					explicit: true,
+					accountNum: parseInt(rootPathMatch[1], 10),
+					accountEmail: "",
+					reason: "path-account",
+				};
+			}
+		}
+
+		const rawUser = parsed.searchParams.get("user");
+		if (rawUser !== null) {
+			if (/^[0-9]$/.test(rawUser)) {
+				return {
+					explicit: true,
+					accountNum: parseInt(rawUser, 10),
+					accountEmail: "",
+					reason: "query-account",
+				};
+			}
+			if (rawUser.includes("@")) {
+				return {
+					explicit: true,
+					accountNum: null,
+					accountEmail: normalizeEmail(rawUser),
+					reason: "query-account-non-numeric",
+				};
+			}
 		}
 	}
 
@@ -962,14 +993,17 @@ export async function recordLastUsedFromTabLoad(
 	const existing = getTabSiteContext(tabId, siteKey);
 
 	// Do not let a pre-redirect page load clobber the saved account while our
-	// own initial redirect is still in flight.
+	// own initial redirect was just issued (< 2s ago). If the redirect flag is
+	// older, clear it and inspect the actual loaded page.
 	if (existing?.redirectInProgress) {
 		setTabSiteContext(tabId, siteKey, {
 			...existing,
 			redirectInProgress: false,
 			updatedAt: now,
 		});
-		return { recorded: false };
+		if (now - (existing.updatedAt || 0) < 2000) {
+			return { recorded: false };
+		}
 	}
 
 	const record = await detectTabAccountFn(tabId, settings.accounts || []);
@@ -1028,15 +1062,26 @@ export async function restoreDefaultOnlyTabStates(settings) {
 			});
 			if (!match) continue;
 
+			const siteEntry = getSiteSettingEntry(
+				match.domain,
+				settings?.siteSettings,
+			);
+			const isLastUsedSite = siteEntry?.value === SITE_LAST_USED;
 			const target = resolvePreferredAccount(match.domain, settings);
-			if (!target) continue;
+			if (!target && !isLastUsedSite) continue;
 
-			const extracted = extractAccount(tab.url, match.domain);
+			const siteKey = getSiteKey(match.domain);
+			const explicit = isExplicitAccountSwitchUrl(tab.url, match.domain);
+			const extracted =
+				explicit.accountNum ?? extractAccount(tab.url, match.domain);
 			const manualOverride =
-				extracted !== null && extracted !== target.accountNum;
+				!isLastUsedSite &&
+				target !== null &&
+				extracted !== null &&
+				extracted !== target.accountNum;
 
-			setTabSiteContext(tab.id, target.key, {
-				preferredAccount: target.accountNum,
+			setTabSiteContext(tab.id, siteKey, {
+				preferredAccount: target?.accountNum ?? null,
 				activeAccount: extracted,
 				initialized: true,
 				manualOverride,
