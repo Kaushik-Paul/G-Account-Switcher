@@ -8,8 +8,8 @@ Google identifies accounts by a numeric index (0, 1, 2, ...) in URLs via two pat
 
 | Pattern                      | Example                        | Services                                                                                                                                                                                                                 |
 | ---------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Path-based** `/u/X/`       | `mail.google.com/mail/u/1/`    | Gmail, Drive (folders), Calendar, Contacts, Keep, Chat, Tasks, Photos, Groups, Gemini, AI Studio, Cloud Console, Admin Console, My Account, Google One, Notifications, Translate                                          |
-| **Query-based** `authuser=X` | `google.com/search?authuser=1` | Search, Maps, AI Mode, Docs, Sheets, Slides, Forms, Drawings, YouTube (+ Studio), Drive (file links), Meet, NotebookLM, Play Store, Analytics, Tag Manager, Looker Studio, Search Console, Ads, AdSense, AdMob, Firebase |
+| **Path-based** `/u/X/`       | `mail.google.com/mail/u/1/`    | Gmail, Drive (folders), Calendar, Contacts, Keep, Chat, Tasks, Photos, Groups, Gemini, AI Studio, Admin Console, My Account, Google One, Notifications, Translate                                                         |
+| **Query-based** `authuser=X` | `google.com/search?authuser=1` | Search, Maps, AI Mode, Cloud Console, Docs, Sheets, Slides, Forms, Drawings, YouTube (+ Studio), Drive (file links), Meet, NotebookLM, Play Store, Analytics, Tag Manager, Looker Studio, Search Console, Ads, AdSense, AdMob, Firebase |
 
 This extension supports two redirection strategies depending on the selected mode (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 
@@ -26,7 +26,7 @@ By default, the extension only activates based on **specific per-site configurat
 
 ## Features
 
-- **Per-site account settings** — Assign specific accounts to individual services (e.g., Account 0 for YouTube, Account 3 for Gmail). Each Docs suite service (Docs, Sheets, Slides, Forms, Drawings) gets its own independent setting, as do Search, Maps, and AI mode on `www.google.com`
+- **Per-site account settings** — Assign a specific account (e.g., Account A for Google Cloud Console), **↻ Last used** (remember whichever account you last switched to on that site only, e.g., `docs.google.com`), or **Off** to individual services. Setting `docs.google.com` covers Docs, Sheets, Slides, Forms, and Drawings together while still allowing per-app overrides (`docs.google.com/spreadsheets`, etc.)
 - **Icon-based account selector** — Current site panel shows clickable account avatars with profile pictures, index badges, and labels for quick switching
 - **Optional global default** — When enabled, unconfigured sites fall back to a single default account
 - **Auto-detect accounts** — Discovers logged-in account emails, names, and profile pictures via Google's ListAccounts endpoint
@@ -84,7 +84,9 @@ For manual/development loading:
 2. Click **🔍 Detect** to auto-discover your logged-in Google accounts (with profile pictures)
 3. Navigate to a Google site — the **Current Site** panel appears with clickable account avatars
 4. Click an avatar to assign that account to the current site — the page auto-refreshes
-5. Configure additional sites via the **Site Settings** section (click **+ Add** or use inline editing)
+5. Configure additional sites via the **Site Settings** section (click **+ Add** to pick a site and account — including **↻ Last used (remember per-site)** — or use inline editing):
+   - **Pin a site to a fixed account:** e.g. add `console.cloud.google.com` → **Account A** so Google Cloud Console opens in Account A even when your Global Default is Account B.
+   - **Remember last switched account per site:** e.g. add `docs.google.com` → **↻ Last used (remember per-site)** so switching accounts on Docs/Sheets/Slides remembers that account for future Docs tabs without affecting other sites.
 6. (Optional) Expand the **Global Default** section and enable it to set a fallback account for all unconfigured sites
 7. Choose between **Proactive**, **Passive**, and **Default Only** mode at the bottom of the popup:
    - Choose **Default Only** if you keep one Google account connected to Chrome Sync (Account A) and want YouTube, Google One, Gmail, or **any** Google service to open with a different preferred account (Account B) by default **without** blocking manual switches back to Account A via Google's native account switcher. Enable **Global Default** with Account B so every Google site (including unlisted `*.google.com` services and fresh-tab `/u/0/` redirects) opens on Account B on first visit.
