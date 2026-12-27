@@ -52,6 +52,44 @@ export async function setSetting(key, value) {
 	return setStorage({ [key]: value });
 }
 
+/**
+ * Persist a site's last-used `{ index, email }` account record in local storage.
+ * Skips the write when the stored record is already identical.
+ *
+ * @param {string} siteKey
+ * @param {{index: number, email: string}} record
+ * @param {Object} [currentMap] - Optional in-memory snapshot to avoid an extra read
+ * @returns {Promise<Object|null>} Updated map if written, or null if unchanged
+ */
+export async function saveSiteLastUsedAccount(siteKey, record, currentMap) {
+	if (!siteKey || !record || !Number.isInteger(record.index)) return null;
+
+	const base =
+		currentMap && typeof currentMap === "object"
+			? currentMap
+			: (await getStorage(STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS))
+					.siteLastUsedAccounts || {};
+
+	const existing = base[siteKey];
+	if (
+		existing &&
+		existing.index === record.index &&
+		(existing.email || "") === (record.email || "")
+	) {
+		return null;
+	}
+
+	const updated = {
+		...base,
+		[siteKey]: {
+			index: record.index,
+			email: record.email || "",
+		},
+	};
+	await setStorage({ [STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS]: updated });
+	return updated;
+}
+
 // Every key a version before 3.3.0 could have left in chrome.storage.sync
 const LEGACY_SYNC_KEYS = [...Object.values(STORAGE_KEYS), "siteOverrides"];
 

@@ -159,7 +159,8 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 
 	const hasRelevantChange = relevantKeys.some((key) => key in changes);
 	const accountsChanged = STORAGE_KEYS.ACCOUNTS in changes;
-	if (!hasRelevantChange && !accountsChanged) return;
+	const lastUsedChanged = STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS in changes;
+	if (!hasRelevantChange && !accountsChanged && !lastUsedChanged) return;
 
 	// Detect enabled transition (false → true) BEFORE updating currentSettings
 	const wasJustEnabled =
@@ -215,6 +216,7 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 					currentSettings.defaultAccount,
 					currentSettings.siteSettings,
 					currentSettings.globalAccountEnabled,
+					currentSettings,
 				);
 			}
 		} catch {
@@ -244,6 +246,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 			currentSettings.defaultAccount,
 			currentSettings.siteSettings,
 			currentSettings.globalAccountEnabled,
+			currentSettings,
 		);
 		return;
 	}
@@ -348,6 +351,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 									settings.defaultAccount,
 									settings.siteSettings || {},
 									settings.globalAccountEnabled || false,
+									settings,
 								);
 					if (!switched) {
 						chrome.tabs.reload(message.tabId).catch(() => {});
@@ -385,6 +389,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 				settings.defaultAccount,
 				settings.siteSettings,
 				settings.globalAccountEnabled,
+				settings,
 			);
 		} else if (settings.enabled && settings.mode === MODES.DEFAULT_ONLY) {
 			await restoreDefaultOnlyTabStates(settings);

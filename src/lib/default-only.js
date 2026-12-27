@@ -11,10 +11,20 @@
  * requests are never unconditionally rewritten. Instead, this tab-aware
  * handler coordinates with chrome.storage.session-backed tab context state.
  */
-import { normalizeEmail, resolvePreferredAccount } from "./account-resolver.js";
+import {
+	buildLastUsedRecord,
+	getSiteSettingEntry,
+	normalizeEmail,
+	resolvePreferredAccount,
+} from "./account-resolver.js";
 import { buildAccountUrl, extractAccount } from "./account-url.js";
-import { GOOGLE_DOMAINS, getSiteKey } from "./constants.js";
-import { findMatchingDomain, isGoogleHost } from "./domains.js";
+import { GOOGLE_DOMAINS, getSiteKey, SITE_LAST_USED } from "./constants.js";
+import {
+	findMatchingDomain,
+	isGoogleHost,
+	pathMatchesPrefix,
+} from "./domains.js";
+import { saveSiteLastUsedAccount } from "./storage.js";
 import {
 	cleanupOtherSitesForTab,
 	cleanupTabState,
@@ -54,6 +64,22 @@ const SERVICE_AUTH_PATH_RE =
 const MAIL_LOGOUT_PATH_RE = /^\/mail\/(logout|u\/\d+\/logout)(\/|$)/i;
 
 const GENERIC_PATH_ACCOUNT_RE = /^((?:\/[^/]+)?\/u\/)(\d+)(?=\/|$)/;
+
+/**
+ * Extract `/u/N/` right after `domain.pathPrefix` on a query-type domain that
+ * also supports path-based switcher URLs (e.g. `docs.google.com/document/u/1/`).
+ *
+ * @param {URL} parsed
+ * @param {Object} domain
+ * @returns {number|null}
+ */
+function extractPrefixedPathAccount(parsed, domain) {
+	if (!domain?.pathPrefix) return null;
+	if (!pathMatchesPrefix(parsed.pathname, domain.pathPrefix)) return null;
+	const after = parsed.pathname.slice(domain.pathPrefix.length);
+	const match = after.match(/^\/u\/(\d+)(?=\/|$)/);
+	return match ? parseInt(match[1], 10) : null;
+}
 
 /**
  * True if `hostname` is an intermediate Google authentication/session-handoff
@@ -235,6 +261,19 @@ export function isExplicitAccountSwitchUrl(url, domain) {
 				reason: "query-account-non-numeric",
 			};
 		}
+
+		// Docs suite apps (and other prefixed query domains) also accept /u/N/
+		// right after their pathPrefix when switching via Google's account picker
+		// (e.g. https://docs.google.com/document/u/2/).
+		const prefixedPathNum = extractPrefixedPathAccount(parsed, domain);
+		if (prefixedPathNum !== null) {
+			return {
+				explicit: true,
+				accountNum: prefixedPathNum,
+				accountEmail: "",
+				reason: "path-account",
+			};
+		}
 	}
 
 	return {
@@ -284,6 +323,24 @@ export function buildDefaultOnlyTargetUrl(
 				GENERIC_PATH_ACCOUNT_RE,
 				`$1${accountNum}`,
 			);
+			return parsed.toString();
+		}
+	}
+
+	// Query-type domains with a pathPrefix that already contain `/u/N/` right
+	// after the prefix (e.g. `docs.google.com/document/u/0/`): rewrite the `/u/N/`
+	// segment instead of leaving conflicting `/u/0/` + `?authuser=N`.
+	if (
+		match.domain.type === "query" &&
+		match.domain.pathPrefix &&
+		pathMatchesPrefix(parsed.pathname, match.domain.pathPrefix)
+	) {
+		const after = parsed.pathname.slice(match.domain.pathPrefix.length);
+		const pathMatch = after.match(/^\/u\/(\d+)(?=\/|$)/);
+		if (pathMatch) {
+			if (parseInt(pathMatch[1], 10) === accountNum) return null;
+			parsed.pathname = `${match.domain.pathPrefix}/u/${accountNum}${after.slice(pathMatch[0].length)}`;
+			parsed.searchParams.delete("authuser");
 			return parsed.toString();
 		}
 	}
@@ -356,8 +413,12 @@ export async function handleDefaultOnlyNavigation(
 	const isFreshAuthReturn =
 		Boolean(authFlow) && now - authFlow.startedAt <= AUTH_FLOW_TTL_MS;
 
+	const siteEntry = getSiteSettingEntry(domain, settings?.siteSettings);
+	const isLastUsedSite = siteEntry?.value === SITE_LAST_USED;
+	const lastUsedKey = isLastUsedSite ? siteEntry.key : null;
+
 	const target = resolvePreferredAccount(domain, settings);
-	if (!target) {
+	if (!target && !isLastUsedSite) {
 		return { action: "none", siteKey };
 	}
 
@@ -367,10 +428,11 @@ export async function handleDefaultOnlyNavigation(
 	// 1. Explicit account URL or native switcher/auth endpoint.
 	//    Exception: on a brand-new tab NOT opened from another Google tab,
 	//    Google's servers frequently 302-redirect bare path-based URLs
-	//    (mail.google.com/, one.google.com/, drive.google.com/, classroom...)
+	//    (mail.google.com/, one.google.com/, drive.google.com/, docs.google.com/document/...)
 	//    directly to /u/0/ before tabs.onUpdated fires. Treat that first /u/0/
 	//    hit as an uninitialized entry and redirect once to the preferred account.
 	const isFreshDefaultServerRedirect =
+		target !== null &&
 		!existing?.initialized &&
 		!openedFromGoogleTab &&
 		!isFreshAuthReturn &&
@@ -382,6 +444,7 @@ export async function handleDefaultOnlyNavigation(
 		// If this navigation is the completion of our own initial redirect,
 		// clear redirectInProgress without marking it as a manual override.
 		if (
+			target !== null &&
 			existing?.redirectInProgress &&
 			explicitCheck.reason !== "service-auth-switch" &&
 			explicitCheck.accountNum === target.accountNum
@@ -403,23 +466,70 @@ export async function handleDefaultOnlyNavigation(
 			};
 		}
 
+		// For sites configured as "Last used", remember this switched account
+		// strictly for that site key so future tabs of that site open with it.
+		if (isLastUsedSite && lastUsedKey) {
+			const record = buildLastUsedRecord(
+				explicitCheck.accountNum,
+				explicitCheck.accountEmail,
+				settings?.accounts,
+			);
+			if (record) {
+				try {
+					const updated = await saveSiteLastUsedAccount(
+						lastUsedKey,
+						record,
+						settings?.siteLastUsedAccounts,
+					);
+					if (updated && settings) {
+						settings.siteLastUsedAccounts = updated;
+					}
+				} catch (error) {
+					console.error(
+						"[G-Account Switcher] Could not save site last-used account:",
+						error,
+					);
+				}
+
+				setTabSiteContext(tabId, siteKey, {
+					preferredAccount: record.index,
+					activeAccount: record.index,
+					initialized: true,
+					manualOverride: false,
+					redirectInProgress: false,
+					updatedAt: now,
+				});
+
+				return {
+					action: "recorded-last-used",
+					siteKey,
+					lastUsedKey,
+					accountNum: record.index,
+					manualOverride: false,
+					reason: explicitCheck.reason,
+				};
+			}
+		}
+
 		let manualOverride = true;
-		if (explicitCheck.reason === "service-auth-switch") {
-			if (explicitCheck.accountNum !== null) {
+		if (target !== null) {
+			if (explicitCheck.reason === "service-auth-switch") {
+				if (explicitCheck.accountNum !== null) {
+					manualOverride = explicitCheck.accountNum !== target.accountNum;
+				} else if (explicitCheck.accountEmail && target.email) {
+					manualOverride = explicitCheck.accountEmail !== target.email;
+				} else {
+					manualOverride = true;
+				}
+			} else if (explicitCheck.accountNum !== null) {
 				manualOverride = explicitCheck.accountNum !== target.accountNum;
 			} else if (explicitCheck.accountEmail && target.email) {
 				manualOverride = explicitCheck.accountEmail !== target.email;
-			} else {
-				manualOverride = true;
 			}
-		} else if (explicitCheck.accountNum !== null) {
-			manualOverride = explicitCheck.accountNum !== target.accountNum;
-		} else if (explicitCheck.accountEmail && target.email) {
-			manualOverride = explicitCheck.accountEmail !== target.email;
 		}
 
 		setTabSiteContext(tabId, siteKey, {
-			preferredAccount: target.accountNum,
+			preferredAccount: target?.accountNum ?? null,
 			activeAccount: explicitCheck.accountNum,
 			initialized: true,
 			manualOverride,
@@ -441,10 +551,10 @@ export async function handleDefaultOnlyNavigation(
 	//    returning to bare youtube.com). Respect the completed auth flow.
 	if (isFreshAuthReturn) {
 		setTabSiteContext(tabId, siteKey, {
-			preferredAccount: target.accountNum,
+			preferredAccount: target?.accountNum ?? null,
 			activeAccount: existing?.activeAccount ?? null,
 			initialized: true,
-			manualOverride: true,
+			manualOverride: !isLastUsedSite,
 			redirectInProgress: false,
 			updatedAt: now,
 		});
@@ -452,7 +562,7 @@ export async function handleDefaultOnlyNavigation(
 			action: "respected-explicit",
 			siteKey,
 			accountNum: existing?.activeAccount ?? null,
-			manualOverride: true,
+			manualOverride: !isLastUsedSite,
 			reason: "auth-flow-return",
 		};
 	}
@@ -475,7 +585,20 @@ export async function handleDefaultOnlyNavigation(
 		};
 	}
 
-	// 4. Fresh bare navigation to a configured service → apply preferred account once
+	// 4. SITE_LAST_USED with no recorded account yet — wait for user's first switch
+	if (!target) {
+		setTabSiteContext(tabId, siteKey, {
+			preferredAccount: null,
+			activeAccount: null,
+			initialized: true,
+			manualOverride: false,
+			redirectInProgress: false,
+			updatedAt: now,
+		});
+		return { action: "none", siteKey };
+	}
+
+	// 5. Fresh bare navigation to a configured service → apply preferred account once
 	const newUrl = buildDefaultOnlyTargetUrl(url, match, target.accountNum);
 	if (!newUrl || newUrl === url) {
 		setTabSiteContext(tabId, siteKey, {
@@ -589,13 +712,17 @@ export async function getTabOverrideStatus(tabId, url, settings) {
 	if (!match) return null;
 
 	const siteKey = getSiteKey(match.domain);
+	const siteEntry = getSiteSettingEntry(match.domain, settings?.siteSettings);
 	const target = resolvePreferredAccount(match.domain, settings);
 	await loadTabState();
 	const context = getTabSiteContext(tabId, siteKey);
 
 	return {
 		siteKey,
-		configured: target !== null,
+		settingKey: siteEntry?.key ?? siteKey,
+		inherited: Boolean(siteEntry?.inherited),
+		isLastUsed: siteEntry?.value === SITE_LAST_USED,
+		configured: target !== null || siteEntry?.value === SITE_LAST_USED,
 		preferredAccount: target?.accountNum ?? null,
 		preferredEmail: target?.email ?? "",
 		context,

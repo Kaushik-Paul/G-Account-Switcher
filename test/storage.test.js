@@ -5,6 +5,7 @@ import {
 	getAllSettings,
 	getStorage,
 	removeLegacySyncData,
+	saveSiteLastUsedAccount,
 	setSetting,
 	setStorage,
 } from "../src/lib/storage.js";
@@ -72,6 +73,25 @@ describe("storage helpers", () => {
 	it("surface storage errors to the caller", async () => {
 		mock.failStorageReads = true;
 		await assert.rejects(getStorage("mode"), /storage unavailable/);
+	});
+
+	it("saveSiteLastUsedAccount writes once and skips identical updates", async () => {
+		const first = await saveSiteLastUsedAccount(
+			"docs.google.com",
+			{ index: 2, email: "c@example.com" },
+			{},
+		);
+		assert.deepEqual(first, {
+			"docs.google.com": { index: 2, email: "c@example.com" },
+		});
+		assert.deepEqual(mock.localData.siteLastUsedAccounts, first);
+
+		const noop = await saveSiteLastUsedAccount(
+			"docs.google.com",
+			{ index: 2, email: "c@example.com" },
+			first,
+		);
+		assert.equal(noop, null);
 	});
 });
 

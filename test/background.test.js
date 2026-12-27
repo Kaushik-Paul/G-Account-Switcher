@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { MODES } from "../src/lib/constants.js";
+import { MODES, SITE_LAST_USED } from "../src/lib/constants.js";
 import { _resetForTests } from "../src/lib/tab-state.js";
 import { installChrome, uninstallChrome } from "./helpers/chrome-mock.js";
 
@@ -178,6 +178,85 @@ describe("background service worker integration", () => {
 		assert.equal(
 			mock.tabUpdates[1].url,
 			"https://colab.research.google.com/?authuser=1",
+		);
+	});
+
+	it("persists per-site Last Used for docs.google.com without wiping other tabs' overrides", async () => {
+		mock.localData.enabled = true;
+		mock.localData.mode = MODES.DEFAULT_ONLY;
+		mock.localData.globalAccountEnabled = true;
+		mock.localData.defaultAccount = 1;
+		mock.localData.defaultAccountEmail = "b@example.com";
+		mock.localData.accounts = [
+			{ index: 0, email: "a@example.com" },
+			{ index: 1, email: "b@example.com" },
+			{ index: 2, email: "c@example.com" },
+		];
+		mock.localData.siteSettings = {
+			"docs.google.com": SITE_LAST_USED,
+			"console.cloud.google.com": 0,
+		};
+		mock.localData.siteAccountEmails = {
+			"console.cloud.google.com": "a@example.com",
+		};
+
+		await loadBackground();
+
+		// Tab 40 manually switches YouTube to Account A
+		await mock.events.tabsUpdated.emit(
+			40,
+			{ url: "https://www.youtube.com/?authuser=0" },
+			{ id: 40 },
+		);
+
+		// Tab 41 switches Docs to Account C -> records siteLastUsedAccounts["docs.google.com"]
+		await mock.events.tabsUpdated.emit(
+			41,
+			{ url: "https://docs.google.com/document/u/2/" },
+			{ id: 41 },
+		);
+		await mock.events.storageChanged.emit(
+			{
+				siteLastUsedAccounts: {
+					oldValue: {},
+					newValue: {
+						"docs.google.com": { index: 2, email: "c@example.com" },
+					},
+				},
+			},
+			"local",
+		);
+
+		// Tab 40's YouTube manual override must still be preserved (not cleared!)
+		await mock.events.tabsUpdated.emit(
+			40,
+			{ url: "https://www.youtube.com/watch?v=still-account-a" },
+			{ id: 40 },
+		);
+		assert.equal(mock.tabUpdates.length, 0);
+
+		// Tab 42 opens bare Google Docs -> uses remembered Account C
+		await mock.events.tabsUpdated.emit(
+			42,
+			{ url: "https://docs.google.com/document/d/doc1/edit" },
+			{ id: 42 },
+		);
+		assert.equal(mock.tabUpdates.length, 1);
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://docs.google.com/document/d/doc1/edit?authuser=2",
+		);
+
+		// Tab 43 opens GCP Console -> always uses Account A
+		await mock.events.tabsUpdated.emit(
+			43,
+			{ url: "https://console.cloud.google.com/welcome" },
+			{ id: 43 },
+		);
+		assert.equal(mock.tabUpdates.length, 2);
+		assert.equal(
+			mock.tabUpdates[1].url,
+			"https://console.cloud.google.com/welcome?authuser=0",
 		);
 	});
 });
