@@ -94,6 +94,59 @@ export function isAuthFlowHost(hostname) {
 }
 
 /**
+ * Extract any account index or email encoded on an `accounts.google.com` or
+ * `accounts.youtube.com` URL (either directly in `authuser`/`Email` params or
+ * inside its `continue=` destination URL).
+ *
+ * @param {URL} parsed
+ * @returns {{accountNum: number|null, accountEmail: string}}
+ */
+function extractAuthFlowAccount(parsed) {
+	const rawAuthuser = parsed.searchParams.get("authuser");
+	if (rawAuthuser !== null) {
+		if (/^\d+$/.test(rawAuthuser)) {
+			return { accountNum: parseInt(rawAuthuser, 10), accountEmail: "" };
+		}
+		if (rawAuthuser.includes("@")) {
+			return { accountNum: null, accountEmail: normalizeEmail(rawAuthuser) };
+		}
+	}
+
+	const rawEmail =
+		parsed.searchParams.get("Email") || parsed.searchParams.get("email");
+	if (rawEmail?.includes("@")) {
+		return { accountNum: null, accountEmail: normalizeEmail(rawEmail) };
+	}
+
+	const cont = parsed.searchParams.get("continue");
+	if (cont) {
+		try {
+			const contUrl = new URL(cont);
+			const contAuthuser = contUrl.searchParams.get("authuser");
+			if (contAuthuser !== null) {
+				if (/^\d+$/.test(contAuthuser)) {
+					return { accountNum: parseInt(contAuthuser, 10), accountEmail: "" };
+				}
+				if (contAuthuser.includes("@")) {
+					return {
+						accountNum: null,
+						accountEmail: normalizeEmail(contAuthuser),
+					};
+				}
+			}
+			const pathMatch = contUrl.pathname.match(GENERIC_PATH_ACCOUNT_RE);
+			if (pathMatch) {
+				return { accountNum: parseInt(pathMatch[2], 10), accountEmail: "" };
+			}
+		} catch {
+			/* invalid continue URL */
+		}
+	}
+
+	return { accountNum: null, accountEmail: "" };
+}
+
+/**
  * Resolve a URL to a GOOGLE_DOMAINS entry for Default Only navigation.
  *
  * Extends `findMatchingDomain` with:
@@ -103,16 +156,18 @@ export function isAuthFlowHost(hostname) {
  *   `drive.google.com/`, `calendar.google.com/`), which Google would otherwise
  *   302-redirect to `/u/0/` before the user sees the page.
  * - Optional generic fallback for any other non-excluded Google/YouTube host
- *   when `allowGenericGoogleFallback` (global default) is enabled.
+ *   when `allowGenericGoogleFallback` (global default) is enabled OR when the
+ *   host has an explicit entry in `siteSettings`.
  *
  * @param {string} url
  * @param {Object} [options]
  * @param {boolean} [options.allowGenericGoogleFallback=false]
+ * @param {Object|null} [options.siteSettings=null]
  * @returns {{domain: Object, isBareRoot: boolean, isGmailAlias: boolean}|null}
  */
 export function resolveDefaultOnlyDomain(
 	url,
-	{ allowGenericGoogleFallback = false } = {},
+	{ allowGenericGoogleFallback = false, siteSettings = null } = {},
 ) {
 	let parsed;
 	try {
@@ -154,9 +209,10 @@ export function resolveDefaultOnlyDomain(
 	}
 
 	// Generic fallback for any other non-excluded *.google.com / *.youtube.com
-	// service when Global Default is enabled.
+	// service when Global Default is enabled or the host has a per-site setting.
+	const hasExplicitHostSetting = Boolean(siteSettings && host in siteSettings);
 	if (
-		allowGenericGoogleFallback &&
+		(allowGenericGoogleFallback || hasExplicitHostSetting) &&
 		isGoogleHost(host) &&
 		!EXCLUDED_FALLBACK_HOSTS.has(host) &&
 		!GOOGLE_DOMAINS.some((d) => d.host === host && d.type === "excluded")
@@ -381,19 +437,21 @@ export async function handleDefaultOnlyNavigation(
 	await loadTabState();
 
 	// Auth-flow hosts (accounts.google.com, accounts.youtube.com): preserve
-	// existing tab context and record the hop so returning from a native account
-	// switch is never mistaken for a fresh visit.
+	// existing tab context and record the hop (plus any target account in params)
+	// so returning from a native account switch is never mistaken for a fresh visit.
 	if (isAuthFlowHost(parsed.hostname)) {
 		const contexts = getTabSiteContexts(tabId).sort(
 			(a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
 		);
 		const fromSiteKey = contexts[0]?.siteKey ?? null;
-		markTabAuthFlow(tabId, fromSiteKey, now);
+		const authAccount = extractAuthFlowAccount(parsed);
+		markTabAuthFlow(tabId, fromSiteKey, now, authAccount);
 		return { action: "preserved-auth-flow", fromSiteKey };
 	}
 
 	const match = resolveDefaultOnlyDomain(url, {
 		allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+		siteSettings: settings?.siteSettings,
 	});
 	if (!match) {
 		// Tab navigated away from Google services — clean up its context state
@@ -547,9 +605,52 @@ export async function handleDefaultOnlyNavigation(
 	}
 
 	// 2. Bare URL immediately after an accounts.google.com / accounts.youtube.com
-	//    round-trip (e.g. YouTube switching cookies via accounts.youtube.com and
-	//    returning to bare youtube.com). Respect the completed auth flow.
+	//    round-trip (e.g. YouTube or Docs switching cookies via accounts.google.com
+	//    and returning to a bare URL). Respect the completed auth flow, and for
+	//    SITE_LAST_USED sites record any account captured during the auth hop.
 	if (isFreshAuthReturn) {
+		if (isLastUsedSite && lastUsedKey) {
+			const record = buildLastUsedRecord(
+				authFlow.accountNum ?? null,
+				authFlow.accountEmail || "",
+				settings?.accounts,
+			);
+			if (record) {
+				try {
+					const updated = await saveSiteLastUsedAccount(
+						lastUsedKey,
+						record,
+						settings?.siteLastUsedAccounts,
+					);
+					if (updated && settings) {
+						settings.siteLastUsedAccounts = updated;
+					}
+				} catch (error) {
+					console.error(
+						"[G-Account Switcher] Could not save site last-used account:",
+						error,
+					);
+				}
+
+				setTabSiteContext(tabId, siteKey, {
+					preferredAccount: record.index,
+					activeAccount: record.index,
+					initialized: true,
+					manualOverride: false,
+					redirectInProgress: false,
+					updatedAt: now,
+				});
+				return {
+					action: "recorded-last-used",
+					siteKey,
+					lastUsedKey,
+					accountNum: record.index,
+					manualOverride: false,
+					reason: "auth-flow-return",
+				};
+			}
+		}
+
 		setTabSiteContext(tabId, siteKey, {
 			preferredAccount: target?.accountNum ?? null,
 			activeAccount: existing?.activeAccount ?? null,
@@ -651,6 +752,7 @@ export async function handleDefaultOnlyNavigation(
 export async function resetTabOverride(tabId, url, settings) {
 	const match = resolveDefaultOnlyDomain(url, {
 		allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+		siteSettings: settings?.siteSettings,
 	});
 	if (!match) return false;
 
@@ -708,6 +810,7 @@ export async function resetTabOverride(tabId, url, settings) {
 export async function getTabOverrideStatus(tabId, url, settings) {
 	const match = resolveDefaultOnlyDomain(url, {
 		allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+		siteSettings: settings?.siteSettings,
 	});
 	if (!match) return null;
 
@@ -731,6 +834,180 @@ export async function getTabOverrideStatus(tabId, url, settings) {
 }
 
 /**
+ * Capture an explicit account switch from a newly created tab's `pendingUrl`
+ * (e.g. Google's account picker opening a new tab to `?authuser=2` or `/u/2/`
+ * that immediately HTTP-302 strips the account before `tabs.onUpdated` fires).
+ *
+ * @param {number} tabId
+ * @param {string} url
+ * @param {Object} settings
+ * @param {Object} [options]
+ * @param {boolean} [options.openedFromGoogleTab=false]
+ * @param {number} [options.now=Date.now()]
+ * @returns {Promise<{recorded: boolean, lastUsedKey?: string, accountNum?: number}>}
+ */
+export async function recordLastUsedFromPendingUrl(
+	tabId,
+	url,
+	settings,
+	{ openedFromGoogleTab = false, now = Date.now() } = {},
+) {
+	if (!url || !settings?.siteSettings) return { recorded: false };
+
+	const match = resolveDefaultOnlyDomain(url, {
+		allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+		siteSettings: settings?.siteSettings,
+	});
+	if (!match) return { recorded: false };
+
+	const { domain } = match;
+	const siteEntry = getSiteSettingEntry(domain, settings.siteSettings);
+	if (siteEntry?.value !== SITE_LAST_USED) return { recorded: false };
+
+	const explicitCheck = isExplicitAccountSwitchUrl(url, domain);
+	if (!explicitCheck.explicit) return { recorded: false };
+
+	// Ignore Google's automatic fresh-tab `/u/0/` 302 when not opened from a Google tab
+	const target = resolvePreferredAccount(domain, settings);
+	if (
+		target !== null &&
+		!openedFromGoogleTab &&
+		explicitCheck.reason === "path-account" &&
+		explicitCheck.accountNum === 0 &&
+		target.accountNum !== 0
+	) {
+		return { recorded: false };
+	}
+
+	const record = buildLastUsedRecord(
+		explicitCheck.accountNum,
+		explicitCheck.accountEmail,
+		settings.accounts,
+	);
+	if (!record) return { recorded: false };
+
+	await loadTabState();
+	try {
+		const updated = await saveSiteLastUsedAccount(
+			siteEntry.key,
+			record,
+			settings.siteLastUsedAccounts,
+		);
+		if (updated) {
+			settings.siteLastUsedAccounts = updated;
+		}
+	} catch (error) {
+		console.error(
+			"[G-Account Switcher] Could not save site last-used account:",
+			error,
+		);
+	}
+
+	const siteKey = getSiteKey(domain);
+	setTabSiteContext(tabId, siteKey, {
+		preferredAccount: record.index,
+		activeAccount: record.index,
+		initialized: true,
+		manualOverride: false,
+		redirectInProgress: false,
+		updatedAt: now,
+	});
+
+	return {
+		recorded: true,
+		lastUsedKey: siteEntry.key,
+		accountNum: record.index,
+	};
+}
+
+/**
+ * After a tab finishes loading (`status === "complete"`) on a site configured
+ * with `SITE_LAST_USED`, detect its active Google account from the page DOM
+ * (Google One Bar / `ogs.google.com/u/N/` iframe) and persist it for that site.
+ *
+ * This handles services like Google Docs, Sheets, Slides, and Cloud that strip
+ * `?authuser=N` / `/u/N/` via server-side 302 or cookie switches before commit.
+ *
+ * @param {number} tabId
+ * @param {string} url
+ * @param {Object} settings
+ * @param {(tabId: number, accounts: Array) => Promise<{index: number, email: string}|null>} detectTabAccountFn
+ * @param {Object} [options]
+ * @param {number} [options.now=Date.now()]
+ * @returns {Promise<{recorded: boolean, lastUsedKey?: string, accountNum?: number}>}
+ */
+export async function recordLastUsedFromTabLoad(
+	tabId,
+	url,
+	settings,
+	detectTabAccountFn,
+	{ now = Date.now() } = {},
+) {
+	if (!tabId || !url || !settings?.siteSettings || !detectTabAccountFn) {
+		return { recorded: false };
+	}
+
+	const match = resolveDefaultOnlyDomain(url, {
+		allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+		siteSettings: settings?.siteSettings,
+	});
+	if (!match) return { recorded: false };
+
+	const { domain } = match;
+	const siteEntry = getSiteSettingEntry(domain, settings.siteSettings);
+	if (siteEntry?.value !== SITE_LAST_USED) return { recorded: false };
+
+	await loadTabState();
+	const siteKey = getSiteKey(domain);
+	const existing = getTabSiteContext(tabId, siteKey);
+
+	// Do not let a pre-redirect page load clobber the saved account while our
+	// own initial redirect is still in flight.
+	if (existing?.redirectInProgress) {
+		setTabSiteContext(tabId, siteKey, {
+			...existing,
+			redirectInProgress: false,
+			updatedAt: now,
+		});
+		return { recorded: false };
+	}
+
+	const record = await detectTabAccountFn(tabId, settings.accounts || []);
+	if (!record) return { recorded: false };
+
+	try {
+		const updated = await saveSiteLastUsedAccount(
+			siteEntry.key,
+			record,
+			settings.siteLastUsedAccounts,
+		);
+		if (updated) {
+			settings.siteLastUsedAccounts = updated;
+		}
+	} catch (error) {
+		console.error(
+			"[G-Account Switcher] Could not save site last-used account:",
+			error,
+		);
+	}
+
+	setTabSiteContext(tabId, siteKey, {
+		preferredAccount: record.index,
+		activeAccount: record.index,
+		initialized: true,
+		manualOverride: false,
+		redirectInProgress: false,
+		updatedAt: now,
+	});
+
+	return {
+		recorded: true,
+		lastUsedKey: siteEntry.key,
+		accountNum: record.index,
+	};
+}
+
+/**
  * Mark already-open configured Google tabs as initialized after extension
  * install/update so they are not disrupted on their next navigation.
  *
@@ -747,6 +1024,7 @@ export async function restoreDefaultOnlyTabStates(settings) {
 
 			const match = resolveDefaultOnlyDomain(tab.url, {
 				allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
+				siteSettings: settings?.siteSettings,
 			});
 			if (!match) continue;
 

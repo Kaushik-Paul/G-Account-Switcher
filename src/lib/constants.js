@@ -67,6 +67,7 @@ export const GOOGLE_DOMAINS = [
 	{ host: "gemini.google.com", type: "path", pathPrefix: "" },
 
 	// Developer & Cloud (uses ?authuser=X in query string)
+	{ host: "cloud.google.com", type: "query" },
 	{ host: "console.cloud.google.com", type: "query" },
 
 	// Play Store (uses ?authuser=X, strips it after load like YouTube)

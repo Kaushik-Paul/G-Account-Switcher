@@ -6,6 +6,8 @@ import {
 	handleDefaultOnlyNavigation,
 	isAuthFlowHost,
 	isExplicitAccountSwitchUrl,
+	recordLastUsedFromPendingUrl,
+	recordLastUsedFromTabLoad,
 	resetTabOverride,
 	resolveDefaultOnlyDomain,
 	restoreDefaultOnlyTabStates,
@@ -778,6 +780,89 @@ describe("Default Only — per-site Last Used & GCP Console", () => {
 		assert.equal(
 			mock.tabUpdates[5].url,
 			"https://docs.google.com/presentation/d/p1/edit?authuser=0",
+		);
+	});
+
+	it("records Last Used via accounts.google.com auth hop, pendingUrl, and status=complete DOM detection on stripped Sheets URLs", async () => {
+		const settings = makeSettings({
+			accounts: THREE_ACCOUNTS,
+			globalAccountEnabled: false,
+			siteSettings: {
+				"docs.google.com/spreadsheets": SITE_LAST_USED,
+				"colab.research.google.com": SITE_LAST_USED,
+			},
+			siteLastUsedAccounts: {},
+		});
+
+		// 1. Auth hop via accounts.google.com carrying continue=...?authuser=2
+		//    returning to bare Sheets URL records Account C
+		const t0 = 2_000_000;
+		await handleDefaultOnlyNavigation(
+			60,
+			"https://docs.google.com/spreadsheets/d/sheet1/edit",
+			settings,
+			{ now: t0 },
+		);
+		await handleDefaultOnlyNavigation(
+			60,
+			"https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fdocs.google.com%2Fspreadsheets%2Fd%2Fsheet1%2Fedit%3Fauthuser%3D2",
+			settings,
+			{ now: t0 + 1000 },
+		);
+		const authReturn = await handleDefaultOnlyNavigation(
+			60,
+			"https://docs.google.com/spreadsheets/d/sheet1/edit",
+			settings,
+			{ now: t0 + 2000 },
+		);
+		assert.equal(authReturn.action, "recorded-last-used");
+		assert.equal(authReturn.accountNum, 2);
+
+		// 2. pendingUrl on a new tab opened from Google captures ?authuser=0 before 302 strips it
+		const pending = await recordLastUsedFromPendingUrl(
+			61,
+			"https://docs.google.com/spreadsheets/d/sheet1/edit?authuser=0",
+			settings,
+			{ openedFromGoogleTab: true, now: t0 + 3000 },
+		);
+		assert.equal(pending.recorded, true);
+		assert.equal(pending.accountNum, 0);
+		assert.deepEqual(
+			mock.localData.siteLastUsedAccounts["docs.google.com/spreadsheets"],
+			{ index: 0, email: "account-a@example.com" },
+		);
+
+		// 3. status=complete page DOM detection updates Last Used when URL has no params at all
+		const loaded = await recordLastUsedFromTabLoad(
+			61,
+			"https://docs.google.com/spreadsheets/d/sheet1/edit",
+			settings,
+			async () => ({ index: 1, email: "account-b@example.com" }),
+		);
+		assert.equal(loaded.recorded, true);
+		assert.equal(loaded.accountNum, 1);
+		assert.deepEqual(
+			mock.localData.siteLastUsedAccounts["docs.google.com/spreadsheets"],
+			{ index: 1, email: "account-b@example.com" },
+		);
+
+		// 4. Custom unlisted Google host configured in siteSettings works even with global default OFF
+		const colabLoaded = await recordLastUsedFromTabLoad(
+			62,
+			"https://colab.research.google.com/drive/123",
+			settings,
+			async () => ({ index: 2, email: "account-c@example.com" }),
+		);
+		assert.equal(colabLoaded.recorded, true);
+		const freshColab = await handleDefaultOnlyNavigation(
+			63,
+			"https://colab.research.google.com/drive/456",
+			settings,
+		);
+		assert.equal(freshColab.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://colab.research.google.com/drive/456?authuser=2",
 		);
 	});
 });

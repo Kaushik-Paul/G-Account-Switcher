@@ -259,4 +259,52 @@ describe("background service worker integration", () => {
 			"https://console.cloud.google.com/welcome?authuser=0",
 		);
 	});
+
+	it("records Last Used on status=complete DOM inspection and tabs.onCreated pendingUrl, and answers detectTabAccount", async () => {
+		mock.localData.enabled = true;
+		mock.localData.mode = MODES.DEFAULT_ONLY;
+		mock.localData.accounts = [
+			{ index: 0, email: "a@example.com" },
+			{ index: 1, email: "b@example.com" },
+			{ index: 2, email: "c@example.com" },
+		];
+		mock.localData.siteSettings = {
+			"docs.google.com/spreadsheets": SITE_LAST_USED,
+			"cloud.google.com": SITE_LAST_USED,
+		};
+
+		await loadBackground();
+
+		// 1. Tab 50 finishes loading bare Google Sheets -> One Bar reports c@example.com
+		mock.scriptResultsByTab[50] = [
+			{ result: { email: "c@example.com", index: null } },
+		];
+		await mock.events.tabsUpdated.emit(
+			50,
+			{ status: "complete" },
+			{ id: 50, url: "https://docs.google.com/spreadsheets/d/abc/edit" },
+		);
+		assert.deepEqual(
+			mock.localData.siteLastUsedAccounts["docs.google.com/spreadsheets"],
+			{ index: 2, email: "c@example.com" },
+		);
+
+		// 2. Popup asks detectTabAccount for tab 50 -> gets Account 2
+		const detected = await sendMessage(mock, {
+			type: "detectTabAccount",
+			tabId: 50,
+		});
+		assert.equal(detected.success, true);
+		assert.deepEqual(detected.record, { index: 2, email: "c@example.com" });
+
+		// 3. New tab created on cloud.google.com with pendingUrl ?authuser=0 records it immediately
+		await mock.events.tabsCreated.emit({
+			id: 51,
+			pendingUrl: "https://cloud.google.com/?authuser=0",
+		});
+		assert.deepEqual(mock.localData.siteLastUsedAccounts["cloud.google.com"], {
+			index: 0,
+			email: "a@example.com",
+		});
+	});
 });

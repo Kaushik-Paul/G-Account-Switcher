@@ -17,11 +17,16 @@
  * loaded yet: they `await settingsReady` first.
  */
 
-import { detectAndMergeAccounts } from "./lib/accounts.js";
+import {
+	detectActiveTabAccount,
+	detectAndMergeAccounts,
+} from "./lib/accounts.js";
 import { MODES, STORAGE_KEYS } from "./lib/constants.js";
 import {
 	getTabOverrideStatus,
 	handleDefaultOnlyNavigation,
+	recordLastUsedFromPendingUrl,
+	recordLastUsedFromTabLoad,
 	resetTabOverride,
 	restoreDefaultOnlyTabStates,
 } from "./lib/default-only.js";
@@ -226,18 +231,57 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 });
 
 /**
+ * Capture explicit account switches from newly opened tabs' pendingUrl before
+ * Google's server-side 302 strips `?authuser=` or `/u/N/`.
+ */
+chrome.tabs.onCreated.addListener(async (tab) => {
+	const initialUrl = tab?.pendingUrl || tab?.url;
+	if (!tab?.id || !initialUrl) return;
+
+	await settingsReady;
+	if (!currentSettings?.enabled) return;
+
+	let openedFromGoogleTab = false;
+	if (tab.openerTabId !== undefined) {
+		try {
+			const opener = await chrome.tabs.get(tab.openerTabId);
+			if (opener?.url) {
+				openedFromGoogleTab = isGoogleHost(new URL(opener.url).hostname);
+			}
+		} catch {
+			/* opener tab may already be closed */
+		}
+	}
+
+	await recordLastUsedFromPendingUrl(tab.id, initialUrl, currentSettings, {
+		openedFromGoogleTab,
+	});
+});
+
+/**
  * Tab navigation listener for Proactive and Default Only modes.
  */
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-	// Only act on actual URL changes (new navigations, link clicks, pushState).
+	// A worker woken by this very event may not have loaded settings yet
+	await settingsReady;
+	if (!currentSettings?.enabled) return;
+
+	// When a SITE_LAST_USED tab finishes loading, inspect its Google One Bar to
+	// record the active account even when Google stripped ?authuser= / /u/N/.
+	if (changeInfo.status === "complete" && tab?.url) {
+		await recordLastUsedFromTabLoad(
+			tabId,
+			tab.url,
+			currentSettings,
+			detectActiveTabAccount,
+		);
+	}
+
+	// Only redirect on actual URL changes (new navigations, link clicks, pushState).
 	// Ignore status-only updates (F5 reload, loading state changes) — those
 	// should never cause a redirect since the user is already on the page.
 	if (!changeInfo.url) return;
 	const url = changeInfo.url;
-
-	// A worker woken by this very event may not have loaded settings yet
-	await settingsReady;
-	if (!currentSettings?.enabled) return;
 
 	if (currentSettings.mode === MODES.PROACTIVE) {
 		await handleProactiveRedirect(
@@ -296,6 +340,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 		getAllSettings()
 			.then((settings) => sendResponse(settings))
 			.catch((error) => sendResponse({ error: error.message }));
+		return true;
+	}
+
+	if (message.type === "detectTabAccount") {
+		(async () => {
+			await settingsReady;
+			const settings = currentSettings || (await getAllSettings());
+			if (!message.tabId) return null;
+			return detectActiveTabAccount(message.tabId, settings.accounts || []);
+		})()
+			.then((record) => sendResponse({ success: Boolean(record), record }))
+			.catch((error) => sendResponse({ success: false, error: error.message }));
 		return true;
 	}
 

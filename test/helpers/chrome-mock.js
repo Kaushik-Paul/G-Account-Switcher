@@ -11,7 +11,8 @@ function makeArea(data, mock) {
 			if (typeof keys === "string") keys = [keys];
 			const out = {};
 			if (Array.isArray(keys)) {
-				for (const key of keys) if (key in data) out[key] = structuredClone(data[key]);
+				for (const key of keys)
+					if (key in data) out[key] = structuredClone(data[key]);
 			} else {
 				// object form: the values are defaults
 				for (const [key, fallback] of Object.entries(keys)) {
@@ -56,6 +57,7 @@ export function installChrome({ withSession = true } = {}) {
 	const events = {
 		cookiesChanged: makeEvent(),
 		storageChanged: makeEvent(),
+		tabsCreated: makeEvent(),
 		tabsUpdated: makeEvent(),
 		tabsRemoved: makeEvent(),
 		runtimeMessage: makeEvent(),
@@ -67,6 +69,7 @@ export function installChrome({ withSession = true } = {}) {
 		tabReloads: [],
 		openTabs: [],
 		tabsById: {},
+		scriptResultsByTab: {},
 		messages: [],
 		badge: { text: "", color: "" },
 		failNextTabUpdate: false,
@@ -103,7 +106,13 @@ export function installChrome({ withSession = true } = {}) {
 				mock.messages.push(msg);
 			},
 		},
+		scripting: {
+			async executeScript({ target }) {
+				return mock.scriptResultsByTab[target?.tabId] || [];
+			},
+		},
 		tabs: {
+			onCreated: events.tabsCreated,
 			onUpdated: events.tabsUpdated,
 			onRemoved: events.tabsRemoved,
 			async get(tabId) {
@@ -175,7 +184,9 @@ export function installChrome({ withSession = true } = {}) {
 			async get(key) {
 				// Like a real read, the snapshot is taken when the call is made
 				const snapshot =
-					key in sessionData ? { [key]: structuredClone(sessionData[key]) } : {};
+					key in sessionData
+						? { [key]: structuredClone(sessionData[key]) }
+						: {};
 				if (mock.sessionGetDelay) {
 					await new Promise((r) => setTimeout(r, mock.sessionGetDelay));
 				}

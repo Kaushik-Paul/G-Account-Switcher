@@ -222,13 +222,24 @@ export function cleanupOtherSitesForTab(tabId, keepSiteKey) {
  * @param {number} tabId
  * @param {string|null} fromSiteKey
  * @param {number} [startedAt=Date.now()]
+ * @param {{accountNum?: number|null, accountEmail?: string}} [extra]
  */
 export function markTabAuthFlow(
 	tabId,
 	fromSiteKey = null,
 	startedAt = Date.now(),
+	extra = {},
 ) {
-	authFlows.set(String(tabId), { fromSiteKey, startedAt });
+	const existing = authFlows.get(String(tabId));
+	authFlows.set(String(tabId), {
+		fromSiteKey: fromSiteKey ?? existing?.fromSiteKey ?? null,
+		startedAt,
+		accountNum:
+			extra.accountNum !== undefined && extra.accountNum !== null
+				? extra.accountNum
+				: (existing?.accountNum ?? null),
+		accountEmail: extra.accountEmail || existing?.accountEmail || "",
+	});
 	persistAuthFlows();
 }
 

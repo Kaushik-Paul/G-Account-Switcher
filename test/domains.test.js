@@ -125,6 +125,7 @@ describe("findMatchingDomain", () => {
 			findMatchingDomain("https://console.cloud.google.com/").type,
 			"query",
 		);
+		assert.equal(findMatchingDomain("https://cloud.google.com/").type, "query");
 	});
 
 	it("does not treat a longer path word as a prefix match", () => {
