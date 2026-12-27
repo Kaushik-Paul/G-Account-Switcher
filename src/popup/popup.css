@@ -388,6 +388,11 @@ body {
 	background: var(--green-surface);
 }
 
+.site-account-icon.selected.special-last-used {
+	border-color: var(--accent);
+	background: var(--bg-selected);
+}
+
 .site-account-icon .account-avatar {
 	width: 32px;
 	height: 32px;
@@ -671,6 +676,13 @@ body {
 .site-setting-avatar.disabled {
 	background: var(--badge-bg);
 	font-size: 12px;
+}
+
+.site-setting-avatar.last-used {
+	background: var(--accent-surface);
+	color: var(--accent);
+	font-size: 13px;
+	font-weight: 600;
 }
 
 .site-setting-info {

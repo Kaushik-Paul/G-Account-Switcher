@@ -5,16 +5,24 @@
  * via icon-based avatar selector, site settings management, account
  * detection/management, collapsible global default section, and mode switching.
  */
-import { normalizeEmail } from "../lib/account-resolver.js";
+import {
+	buildLastUsedRecord,
+	getSiteSettingEntry,
+	normalizeEmail,
+} from "../lib/account-resolver.js";
 import {
 	GOOGLE_DOMAINS,
 	getSiteKey,
 	MAX_ACCOUNT_INDEX,
 	MODES,
 	SITE_DISABLED,
+	SITE_LAST_USED,
 	STORAGE_KEYS,
 } from "../lib/constants.js";
-import { resolveDefaultOnlyDomain } from "../lib/default-only.js";
+import {
+	isExplicitAccountSwitchUrl,
+	resolveDefaultOnlyDomain,
+} from "../lib/default-only.js";
 import { isGoogleHost } from "../lib/domains.js";
 import { getStorage, setStorage } from "../lib/storage.js";
 
@@ -36,7 +44,7 @@ const siteSettingListEl = document.getElementById("siteSettingList");
 const addSiteSettingBtn = document.getElementById("addSiteSettingBtn");
 const addSiteSettingForm = document.getElementById("addSiteSettingForm");
 const settingSiteSelect = document.getElementById("settingSite");
-const settingAccountInput = document.getElementById("settingAccount");
+const settingAccountSelect = document.getElementById("settingAccount");
 const saveSiteSettingBtn = document.getElementById("saveSiteSettingBtn");
 const cancelSiteSettingBtn = document.getElementById("cancelSiteSettingBtn");
 const siteSettingEmpty = document.getElementById("siteSettingEmpty");
@@ -71,9 +79,92 @@ let currentSettings = {};
 let currentTab = null;
 let currentTabContext = null;
 
+const SITE_DISPLAY_HINTS = {
+	"console.cloud.google.com": "Google Cloud Console",
+	"docs.google.com": "All Google Docs apps",
+	"docs.google.com/document": "Docs only",
+	"docs.google.com/spreadsheets": "Sheets only",
+	"docs.google.com/presentation": "Slides only",
+	"docs.google.com/forms": "Forms only",
+	"docs.google.com/drawings": "Drawings only",
+	"www.google.com/maps": "Google Maps",
+	"www.google.com/aimode": "Google AI Mode",
+};
+
 function emailForAccountIndex(index) {
 	const acc = (currentSettings.accounts || []).find((a) => a.index === index);
 	return normalizeEmail(acc?.email);
+}
+
+function formatAccountLabel(index, accounts) {
+	const acc = (accounts || []).find((a) => a.index === index);
+	if (!acc) return `Account ${index}`;
+	return `${acc.label || acc.email || acc.name} (Account ${index})`;
+}
+
+function formatLastUsedLabel(siteKey, accounts) {
+	const entry = currentSettings.siteLastUsedAccounts?.[siteKey];
+	if (!entry || !Number.isInteger(entry.index)) return null;
+	const byEmail = entry.email
+		? (accounts || []).find(
+				(a) => normalizeEmail(a.email) === normalizeEmail(entry.email),
+			)
+		: null;
+	const acc = byEmail || (accounts || []).find((a) => a.index === entry.index);
+	const resolvedIndex = acc ? acc.index : entry.index;
+	if (acc) {
+		return `${acc.label || acc.email || acc.name} (Account ${resolvedIndex})`;
+	}
+	return entry.email
+		? `${entry.email} (Account ${resolvedIndex})`
+		: `Account ${resolvedIndex}`;
+}
+
+function populateSiteAccountSelect(selectEl, selectedValue) {
+	const accounts = currentSettings.accounts || [];
+	selectEl.textContent = "";
+
+	if (accounts.length > 0) {
+		accounts.forEach((acc) => {
+			const opt = document.createElement("option");
+			opt.value = acc.index.toString();
+			opt.textContent = `${acc.index}: ${acc.label || acc.email || acc.name || `Account ${acc.index}`}`;
+			if (acc.index === selectedValue) opt.selected = true;
+			selectEl.appendChild(opt);
+		});
+		if (
+			Number.isInteger(selectedValue) &&
+			selectedValue >= 0 &&
+			selectedValue <= MAX_ACCOUNT_INDEX &&
+			!accounts.some((a) => a.index === selectedValue)
+		) {
+			const fallbackOpt = document.createElement("option");
+			fallbackOpt.value = selectedValue.toString();
+			fallbackOpt.textContent = `${selectedValue}: Account ${selectedValue}`;
+			fallbackOpt.selected = true;
+			selectEl.appendChild(fallbackOpt);
+		}
+	} else {
+		for (let i = 0; i <= MAX_ACCOUNT_INDEX; i++) {
+			const opt = document.createElement("option");
+			opt.value = i.toString();
+			opt.textContent = `Account ${i}`;
+			if (i === selectedValue) opt.selected = true;
+			selectEl.appendChild(opt);
+		}
+	}
+
+	const lastUsedOpt = document.createElement("option");
+	lastUsedOpt.value = SITE_LAST_USED.toString();
+	lastUsedOpt.textContent = "↻ Last used (remember per-site)";
+	if (selectedValue === SITE_LAST_USED) lastUsedOpt.selected = true;
+	selectEl.appendChild(lastUsedOpt);
+
+	const disableOpt = document.createElement("option");
+	disableOpt.value = SITE_DISABLED.toString();
+	disableOpt.textContent = "🚫 Disable redirection";
+	if (selectedValue === SITE_DISABLED) disableOpt.selected = true;
+	selectEl.appendChild(disableOpt);
 }
 
 function updateModeDescription() {
@@ -219,6 +310,17 @@ function renderCurrentSite() {
 		siteAccountIconsEl.appendChild(icon);
 	});
 
+	// "Last used" option (remembers last switched account for this site only)
+	const lastUsedIcon = createSiteIcon({
+		value: SITE_LAST_USED.toString(),
+		label: "↻",
+		caption: "Last used",
+		isSpecial: true,
+		isSelected: currentSetting === SITE_LAST_USED,
+		specialClass: currentSetting === SITE_LAST_USED ? "special-last-used" : "",
+	});
+	siteAccountIconsEl.appendChild(lastUsedIcon);
+
 	// "Disable" option
 	const disableIcon = createSiteIcon({
 		value: SITE_DISABLED.toString(),
@@ -230,7 +332,7 @@ function renderCurrentSite() {
 	siteAccountIconsEl.appendChild(disableIcon);
 
 	// Status line
-	updateCurrentSiteStatusText(key, currentSetting, accounts);
+	updateCurrentSiteStatusText(domain, currentSetting, accounts);
 	renderCurrentSiteOverride();
 }
 
@@ -309,16 +411,43 @@ function createSiteIcon({
 /**
  * Update the status text below the icon selector.
  */
-function updateCurrentSiteStatusText(_host, currentSetting, accounts) {
+function updateCurrentSiteStatusText(domain, currentSetting, accounts) {
+	const key = getSiteKey(domain);
 	if (currentSetting === SITE_DISABLED) {
 		currentSiteStatus.textContent = "🚫 Redirection disabled for this site";
-	} else if (currentSetting !== undefined) {
-		const acc = accounts.find((a) => a.index === currentSetting);
-		const label = acc
-			? acc.label || acc.email || acc.name
-			: `Account ${currentSetting}`;
-		currentSiteStatus.textContent = `✓ Using: ${label} (Account ${currentSetting})`;
-	} else if (currentSettings.globalAccountEnabled) {
+		return;
+	}
+	if (currentSetting === SITE_LAST_USED) {
+		const lastLabel = formatLastUsedLabel(key, accounts);
+		currentSiteStatus.textContent = lastLabel
+			? `↻ Last used: ${lastLabel}`
+			: "↻ Last used — switch account on this site to remember it";
+		return;
+	}
+	if (currentSetting !== undefined) {
+		currentSiteStatus.textContent = `✓ Using: ${formatAccountLabel(currentSetting, accounts)}`;
+		return;
+	}
+
+	const inheritedEntry = getSiteSettingEntry(
+		domain,
+		currentSettings.siteSettings,
+	);
+	if (inheritedEntry?.inherited) {
+		if (inheritedEntry.value === SITE_DISABLED) {
+			currentSiteStatus.textContent = `Inherited from ${inheritedEntry.key}: 🚫 Disabled`;
+		} else if (inheritedEntry.value === SITE_LAST_USED) {
+			const lastLabel = formatLastUsedLabel(inheritedEntry.key, accounts);
+			currentSiteStatus.textContent = lastLabel
+				? `Inherited from ${inheritedEntry.key}: ↻ Last used (${lastLabel})`
+				: `Inherited from ${inheritedEntry.key}: ↻ Last used`;
+		} else {
+			currentSiteStatus.textContent = `Inherited from ${inheritedEntry.key}: ${formatAccountLabel(inheritedEntry.value, accounts)}`;
+		}
+		return;
+	}
+
+	if (currentSettings.globalAccountEnabled) {
 		currentSiteStatus.textContent = `Using global default (Account ${currentSettings.defaultAccount})`;
 	} else {
 		currentSiteStatus.textContent = "No setting — using browser default";
@@ -337,22 +466,47 @@ async function handleCurrentSiteSelection(accountIndex) {
 	const key = getSiteKey(domain);
 	const siteSettings = { ...(currentSettings.siteSettings || {}) };
 	const siteAccountEmails = { ...(currentSettings.siteAccountEmails || {}) };
+	const siteLastUsedAccounts = {
+		...(currentSettings.siteLastUsedAccounts || {}),
+	};
 	let shouldRefresh = true;
 
 	if (accountIndex === null) {
 		// Remove site setting — use default
 		delete siteSettings[key];
 		delete siteAccountEmails[key];
+		delete siteLastUsedAccounts[key];
 		showStatus(`Removed setting for ${key}`, "info");
 	} else if (accountIndex === SITE_DISABLED) {
 		// Disable redirection
 		siteSettings[key] = SITE_DISABLED;
 		delete siteAccountEmails[key];
+		delete siteLastUsedAccounts[key];
 		showStatus(`Redirection disabled for ${key}`, "info");
+		shouldRefresh = false;
+	} else if (accountIndex === SITE_LAST_USED) {
+		// Remember last switched account for this site only
+		siteSettings[key] = SITE_LAST_USED;
+		delete siteAccountEmails[key];
+
+		// Seed from current tab URL or tab context if an account is already active
+		const explicit = isExplicitAccountSwitchUrl(currentTab.url, domain);
+		const seedNum =
+			explicit.accountNum ?? currentTabContext?.context?.activeAccount ?? null;
+		const seedRecord = buildLastUsedRecord(
+			seedNum,
+			explicit.accountEmail,
+			currentSettings.accounts,
+		);
+		if (seedRecord) {
+			siteLastUsedAccounts[key] = seedRecord;
+		}
+		showStatus(`${key} → Last used (per-site)`, "success");
 		shouldRefresh = false;
 	} else {
 		// Set specific account
 		siteSettings[key] = accountIndex;
+		delete siteLastUsedAccounts[key];
 		const email = emailForAccountIndex(accountIndex);
 		if (email) {
 			siteAccountEmails[key] = email;
@@ -366,15 +520,17 @@ async function handleCurrentSiteSelection(accountIndex) {
 
 	currentSettings.siteSettings = siteSettings;
 	currentSettings.siteAccountEmails = siteAccountEmails;
+	currentSettings.siteLastUsedAccounts = siteLastUsedAccounts;
 	await updateSettingsAndWait({
 		[STORAGE_KEYS.SITE_SETTINGS]: siteSettings,
 		[STORAGE_KEYS.SITE_ACCOUNT_EMAILS]: siteAccountEmails,
+		[STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS]: siteLastUsedAccounts,
 	});
 	currentTabContext = null;
 	renderCurrentSite();
 	renderSiteSettings(siteSettings, currentSettings.accounts);
 
-	// Auto-refresh current tab (skip when disabling redirection)
+	// Auto-refresh current tab (skip when disabling redirection or enabling Last used)
 	if (shouldRefresh) {
 		refreshCurrentTabNow();
 	}
@@ -385,7 +541,9 @@ async function handleCurrentSiteSelection(accountIndex) {
 function renderAccounts(accounts) {
 	// Remove existing account items (keep empty state)
 	const existingItems = accountListEl.querySelectorAll(".account-item");
-	existingItems.forEach((item) => item.remove());
+	for (const item of existingItems) {
+		item.remove();
+	}
 
 	if (!accounts || accounts.length === 0) {
 		emptyState.classList.remove("hidden");
@@ -653,7 +811,9 @@ function renderSiteSettings(siteSettings, accounts) {
 	// Remove existing items (keep empty state element)
 	const existingItems =
 		siteSettingListEl.querySelectorAll(".site-setting-item");
-	existingItems.forEach((item) => item.remove());
+	for (const item of existingItems) {
+		item.remove();
+	}
 
 	const entries = Object.entries(siteSettings || {});
 	if (entries.length === 0) {
@@ -672,6 +832,9 @@ function renderSiteSettings(siteSettings, accounts) {
 		if (accountIndex === SITE_DISABLED) {
 			avatar.className = "site-setting-avatar disabled";
 			avatar.textContent = "🚫";
+		} else if (accountIndex === SITE_LAST_USED) {
+			avatar.className = "site-setting-avatar last-used";
+			avatar.textContent = "↻";
 		} else {
 			avatar.className = "site-setting-avatar";
 			const acc = accounts?.find((a) => a.index === accountIndex);
@@ -697,6 +860,12 @@ function renderSiteSettings(siteSettings, accounts) {
 		if (accountIndex === SITE_DISABLED) {
 			acctLabel.className = "site-setting-account disabled-text";
 			acctLabel.textContent = "Redirection disabled";
+		} else if (accountIndex === SITE_LAST_USED) {
+			acctLabel.className = "site-setting-account";
+			const lastLabel = formatLastUsedLabel(host, accounts);
+			acctLabel.textContent = lastLabel
+				? `Last used · ${lastLabel}`
+				: "Last used · waiting for switch";
 		} else {
 			acctLabel.className = "site-setting-account";
 			const acc = accounts?.find((a) => a.index === accountIndex);
@@ -748,27 +917,10 @@ function renderSiteSettings(siteSettings, accounts) {
  * with a <select> dropdown for quick account switching.
  */
 function startInlineEdit(host, currentAccountIndex, infoEl) {
-	const accounts = currentSettings.accounts || [];
-
 	// Replace the account label with a select
 	const select = document.createElement("select");
 	select.className = "site-setting-inline-select";
-
-	// Account options
-	accounts.forEach((acc) => {
-		const opt = document.createElement("option");
-		opt.value = acc.index.toString();
-		opt.textContent = `${acc.index}: ${acc.label || acc.email || acc.name || `Account ${acc.index}`}`;
-		if (acc.index === currentAccountIndex) opt.selected = true;
-		select.appendChild(opt);
-	});
-
-	// Disable option
-	const disableOpt = document.createElement("option");
-	disableOpt.value = SITE_DISABLED.toString();
-	disableOpt.textContent = "🚫 Disable redirection";
-	if (currentAccountIndex === SITE_DISABLED) disableOpt.selected = true;
-	select.appendChild(disableOpt);
+	populateSiteAccountSelect(select, currentAccountIndex);
 
 	// Replace info content with select
 	infoEl.textContent = "";
@@ -792,9 +944,16 @@ function startInlineEdit(host, currentAccountIndex, infoEl) {
 			const siteAccountEmails = {
 				...(currentSettings.siteAccountEmails || {}),
 			};
-			if (newIndex === SITE_DISABLED) {
+			const siteLastUsedAccounts = {
+				...(currentSettings.siteLastUsedAccounts || {}),
+			};
+			if (newIndex === SITE_DISABLED || newIndex === SITE_LAST_USED) {
 				delete siteAccountEmails[host];
+				if (newIndex === SITE_DISABLED) {
+					delete siteLastUsedAccounts[host];
+				}
 			} else {
+				delete siteLastUsedAccounts[host];
 				const email = emailForAccountIndex(newIndex);
 				if (email) {
 					siteAccountEmails[host] = email;
@@ -804,17 +963,24 @@ function startInlineEdit(host, currentAccountIndex, infoEl) {
 			}
 			currentSettings.siteSettings = siteSettings;
 			currentSettings.siteAccountEmails = siteAccountEmails;
+			currentSettings.siteLastUsedAccounts = siteLastUsedAccounts;
 			await updateSettingsAndWait({
 				[STORAGE_KEYS.SITE_SETTINGS]: siteSettings,
 				[STORAGE_KEYS.SITE_ACCOUNT_EMAILS]: siteAccountEmails,
+				[STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS]: siteLastUsedAccounts,
 			});
 			currentTabContext = null;
 			renderCurrentSite();
-			showStatus(
-				`${host} → ${newIndex === SITE_DISABLED ? "Disabled" : `Account ${newIndex}`}`,
-				"success",
-			);
-			refreshCurrentTabNow();
+			const statusLabel =
+				newIndex === SITE_DISABLED
+					? "Disabled"
+					: newIndex === SITE_LAST_USED
+						? "Last used"
+						: `Account ${newIndex}`;
+			showStatus(`${host} → ${statusLabel}`, "success");
+			if (newIndex !== SITE_DISABLED && newIndex !== SITE_LAST_USED) {
+				refreshCurrentTabNow();
+			}
 		}
 		renderSiteSettings(currentSettings.siteSettings, currentSettings.accounts);
 	};
@@ -829,13 +995,19 @@ function startInlineEdit(host, currentAccountIndex, infoEl) {
 async function removeSiteSetting(host) {
 	const siteSettings = { ...currentSettings.siteSettings };
 	const siteAccountEmails = { ...(currentSettings.siteAccountEmails || {}) };
+	const siteLastUsedAccounts = {
+		...(currentSettings.siteLastUsedAccounts || {}),
+	};
 	delete siteSettings[host];
 	delete siteAccountEmails[host];
+	delete siteLastUsedAccounts[host];
 	currentSettings.siteSettings = siteSettings;
 	currentSettings.siteAccountEmails = siteAccountEmails;
+	currentSettings.siteLastUsedAccounts = siteLastUsedAccounts;
 	await updateSettingsAndWait({
 		[STORAGE_KEYS.SITE_SETTINGS]: siteSettings,
 		[STORAGE_KEYS.SITE_ACCOUNT_EMAILS]: siteAccountEmails,
+		[STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS]: siteLastUsedAccounts,
 	});
 	currentTabContext = null;
 	renderSiteSettings(siteSettings, currentSettings.accounts);
@@ -861,7 +1033,8 @@ function populateSettingSites() {
 	keys.forEach((key) => {
 		const option = document.createElement("option");
 		option.value = key;
-		option.textContent = key;
+		const hint = SITE_DISPLAY_HINTS[key];
+		option.textContent = hint ? `${key} (${hint})` : key;
 		// Disable if already has a setting
 		if (currentSettings.siteSettings && key in currentSettings.siteSettings) {
 			option.disabled = true;
@@ -873,28 +1046,29 @@ function populateSettingSites() {
 
 function showAddSiteSettingForm() {
 	populateSettingSites();
-	settingAccountInput.value = currentSettings.defaultAccount || 0;
+	populateSiteAccountSelect(
+		settingAccountSelect,
+		currentSettings.defaultAccount || 0,
+	);
 	addSiteSettingForm.classList.remove("hidden");
 }
 
 async function saveNewSiteSetting() {
 	const host = settingSiteSelect.value;
-	const accountIndex = parseInt(settingAccountInput.value, 10);
+	const accountIndex = parseInt(settingAccountSelect.value, 10);
 
 	if (!host) {
 		showStatus("Select a site", "error");
 		return;
 	}
 
+	const isSpecial =
+		accountIndex === SITE_DISABLED || accountIndex === SITE_LAST_USED;
 	if (
 		Number.isNaN(accountIndex) ||
-		accountIndex < -1 ||
-		accountIndex > MAX_ACCOUNT_INDEX
+		(!isSpecial && (accountIndex < 0 || accountIndex > MAX_ACCOUNT_INDEX))
 	) {
-		showStatus(
-			`Account must be 0-${MAX_ACCOUNT_INDEX}, or -1 to disable`,
-			"error",
-		);
+		showStatus("Select a valid account option", "error");
 		return;
 	}
 
@@ -903,9 +1077,16 @@ async function saveNewSiteSetting() {
 		[host]: accountIndex,
 	};
 	const siteAccountEmails = { ...(currentSettings.siteAccountEmails || {}) };
-	if (accountIndex === SITE_DISABLED) {
+	const siteLastUsedAccounts = {
+		...(currentSettings.siteLastUsedAccounts || {}),
+	};
+	if (isSpecial) {
 		delete siteAccountEmails[host];
+		if (accountIndex === SITE_DISABLED) {
+			delete siteLastUsedAccounts[host];
+		}
 	} else {
+		delete siteLastUsedAccounts[host];
 		const email = emailForAccountIndex(accountIndex);
 		if (email) {
 			siteAccountEmails[host] = email;
@@ -915,17 +1096,27 @@ async function saveNewSiteSetting() {
 	}
 	currentSettings.siteSettings = siteSettings;
 	currentSettings.siteAccountEmails = siteAccountEmails;
+	currentSettings.siteLastUsedAccounts = siteLastUsedAccounts;
 	await updateSettingsAndWait({
 		[STORAGE_KEYS.SITE_SETTINGS]: siteSettings,
 		[STORAGE_KEYS.SITE_ACCOUNT_EMAILS]: siteAccountEmails,
+		[STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS]: siteLastUsedAccounts,
 	});
 	currentTabContext = null;
 
 	addSiteSettingForm.classList.add("hidden");
 	renderSiteSettings(siteSettings, currentSettings.accounts);
 	renderCurrentSite();
-	showStatus(`Setting added: ${host} → Account ${accountIndex}`, "success");
-	refreshCurrentTabNow();
+	const statusLabel =
+		accountIndex === SITE_DISABLED
+			? "Disabled"
+			: accountIndex === SITE_LAST_USED
+				? "Last used"
+				: `Account ${accountIndex}`;
+	showStatus(`Setting added: ${host} → ${statusLabel}`, "success");
+	if (!isSpecial) {
+		refreshCurrentTabNow();
+	}
 }
 
 // ─── Global Section ───
@@ -1006,6 +1197,7 @@ async function handleDetect() {
 				STORAGE_KEYS.ACCOUNTS,
 				STORAGE_KEYS.SITE_SETTINGS,
 				STORAGE_KEYS.SITE_ACCOUNT_EMAILS,
+				STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS,
 				STORAGE_KEYS.DEFAULT_ACCOUNT,
 				STORAGE_KEYS.DEFAULT_ACCOUNT_EMAIL,
 			]);
@@ -1167,6 +1359,7 @@ async function initPopup() {
 				STORAGE_KEYS.ACCOUNTS,
 				STORAGE_KEYS.SITE_SETTINGS,
 				STORAGE_KEYS.SITE_ACCOUNT_EMAILS,
+				STORAGE_KEYS.SITE_LAST_USED_ACCOUNTS,
 			]),
 			chrome.tabs.query({ active: true, currentWindow: true }),
 		]);
