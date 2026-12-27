@@ -15,9 +15,15 @@
  *   unless the user explicitly switches accounts via the popup or settings
  *   change (which clears all synced state).
  */
+import {
+	buildLastUsedRecord,
+	getSiteSettingEntry,
+	resolveAccountIndex,
+} from "./account-resolver.js";
 import { buildAccountUrl, extractAccount } from "./account-url.js";
-import { getSiteKey, SITE_DISABLED } from "./constants.js";
-import { findMatchingDomain } from "./domains.js";
+import { getSiteKey, SITE_DISABLED, SITE_LAST_USED } from "./constants.js";
+import { findMatchingDomain, pathMatchesPrefix } from "./domains.js";
+import { saveSiteLastUsedAccount } from "./storage.js";
 import {
 	cleanupTabState,
 	clearTabState,
@@ -27,6 +33,25 @@ import {
 	recordTabSync,
 } from "./tab-state.js";
 
+function extractUrlAccount(url, domain) {
+	const direct = extractAccount(url, domain);
+	if (direct !== null) return direct;
+	if (domain.type === "query" && domain.pathPrefix) {
+		try {
+			const parsed = new URL(url);
+			if (pathMatchesPrefix(parsed.pathname, domain.pathPrefix)) {
+				const match = parsed.pathname
+					.slice(domain.pathPrefix.length)
+					.match(/^\/u\/(\d+)(?=\/|$)/);
+				if (match) return parseInt(match[1], 10);
+			}
+		} catch {
+			return null;
+		}
+	}
+	return null;
+}
+
 /**
  * Work out which account applies to a domain entry.
  *
@@ -34,23 +59,41 @@ import {
  * @param {Object} siteSettings
  * @param {number} defaultAccount
  * @param {boolean} globalAccountEnabled
+ * @param {Object} [extraSettings] - Optional { siteLastUsedAccounts, accounts }
  * @returns {{key: string, accountNum: number}|null} null when redirection
- *   is disabled for the site, or when nothing is configured for it
+ *   is disabled for the site, last-used has no recorded account yet, or
+ *   nothing is configured for it
  */
 export function resolveTargetAccount(
 	domain,
 	siteSettings,
 	defaultAccount,
 	globalAccountEnabled,
+	extraSettings = {},
 ) {
 	const settings = siteSettings || {};
 	const key = getSiteKey(domain);
-	const hasSiteSetting = key in settings;
+	const siteEntry = getSiteSettingEntry(domain, settings);
 
-	if (hasSiteSetting && settings[key] === SITE_DISABLED) return null;
-	if (!hasSiteSetting && !globalAccountEnabled) return null;
+	if (siteEntry) {
+		if (siteEntry.value === SITE_DISABLED) return null;
+		if (siteEntry.value === SITE_LAST_USED) {
+			const lastUsed = extraSettings?.siteLastUsedAccounts?.[siteEntry.key];
+			if (!lastUsed || typeof lastUsed !== "object") return null;
+			const resolved = resolveAccountIndex({
+				configuredIndex: lastUsed.index,
+				configuredEmail: lastUsed.email,
+				accounts: extraSettings?.accounts || [],
+			});
+			if (!resolved.available) return null;
+			return { key, accountNum: resolved.accountNum };
+		}
+		return { key, accountNum: siteEntry.value };
+	}
 
-	return { key, accountNum: hasSiteSetting ? settings[key] : defaultAccount };
+	if (!globalAccountEnabled) return null;
+
+	return { key, accountNum: defaultAccount };
 }
 
 /**
@@ -89,20 +132,56 @@ export async function handleProactiveRedirect(
 	defaultAccount,
 	siteSettings,
 	globalAccountEnabled,
+	extraSettings = {},
 ) {
 	const domain = findMatchingDomain(url);
 	if (!domain) return false;
+
+	const siteEntry = getSiteSettingEntry(domain, siteSettings);
+	const isLastUsedSite = siteEntry?.value === SITE_LAST_USED;
+	const key = getSiteKey(domain);
+
+	await loadTabState();
+
+	if (isLastUsedSite) {
+		const explicitNum = extractUrlAccount(url, domain);
+		if (explicitNum !== null) {
+			const record = buildLastUsedRecord(
+				explicitNum,
+				"",
+				extraSettings?.accounts || [],
+			);
+			if (record) {
+				try {
+					const updated = await saveSiteLastUsedAccount(
+						siteEntry.key,
+						record,
+						extraSettings?.siteLastUsedAccounts,
+					);
+					if (updated && extraSettings) {
+						extraSettings.siteLastUsedAccounts = updated;
+					}
+				} catch (error) {
+					console.error(
+						"[G-Account Switcher] Could not save site last-used account:",
+						error,
+					);
+				}
+			}
+			recordTabSync(tabId, key, explicitNum);
+			return false;
+		}
+	}
 
 	const target = resolveTargetAccount(
 		domain,
 		siteSettings,
 		defaultAccount,
 		globalAccountEnabled,
+		extraSettings,
 	);
 	if (!target) return false;
-	const { key, accountNum } = target;
-
-	await loadTabState();
+	const { accountNum } = target;
 
 	// Already on the right account: remember it so later navigations in this
 	// tab (which may strip the parameter) are left alone.
@@ -141,6 +220,7 @@ export async function restoreTabSyncStates(
 	defaultAccount,
 	siteSettings,
 	globalAccountEnabled,
+	extraSettings = {},
 ) {
 	try {
 		await loadTabState();
@@ -158,6 +238,7 @@ export async function restoreTabSyncStates(
 				siteSettings,
 				defaultAccount,
 				globalAccountEnabled,
+				extraSettings,
 			);
 			if (!target) continue;
 
@@ -207,6 +288,7 @@ export async function applyForceSwitch(
 	targetAccount,
 	siteSettings,
 	globalAccountEnabled,
+	extraSettings = {},
 ) {
 	const domain = findMatchingDomain(url);
 	if (!domain) return false;
@@ -216,6 +298,7 @@ export async function applyForceSwitch(
 		siteSettings,
 		targetAccount,
 		globalAccountEnabled,
+		extraSettings,
 	);
 	if (!target) return false;
 

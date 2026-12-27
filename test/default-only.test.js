@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { MODES, SITE_DISABLED } from "../src/lib/constants.js";
+import { MODES, SITE_DISABLED, SITE_LAST_USED } from "../src/lib/constants.js";
 import {
 	getTabOverrideStatus,
 	handleDefaultOnlyNavigation,
@@ -647,5 +647,137 @@ describe("Default Only — tab lifecycle, service worker suspension, and reset",
 		);
 		assert.equal(mailStatus.hasManualOverride, true);
 		assert.equal(mock.tabUpdates.length, 0);
+	});
+});
+
+describe("Default Only — per-site Last Used & GCP Console", () => {
+	const THREE_ACCOUNTS = [
+		{ index: 0, email: "account-a@example.com", name: "Account A" },
+		{ index: 1, email: "account-b@example.com", name: "Account B" },
+		{ index: 2, email: "account-c@example.com", name: "Account C" },
+	];
+
+	it("remembers the last changed account strictly for docs.google.com while keeping GCP Console pinned to Account A and other sites on Global Default", async () => {
+		const settings = makeSettings({
+			accounts: THREE_ACCOUNTS,
+			globalAccountEnabled: true,
+			defaultAccount: 1,
+			defaultAccountEmail: "account-b@example.com",
+			siteSettings: {
+				"docs.google.com": SITE_LAST_USED,
+				"console.cloud.google.com": 0,
+			},
+			siteAccountEmails: {
+				"console.cloud.google.com": "account-a@example.com",
+			},
+			siteLastUsedAccounts: {},
+		});
+
+		// 1. Fresh GCP Console tab always opens in Account A (index 0) via ?authuser=0
+		const gcp = await handleDefaultOnlyNavigation(
+			50,
+			"https://console.cloud.google.com/home/dashboard?project=my-proj",
+			settings,
+		);
+		assert.equal(gcp.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[0].url,
+			"https://console.cloud.google.com/home/dashboard?project=my-proj&authuser=0",
+		);
+
+		// 2. First bare visit to Docs before any switch: does NOT force Global Default (Account B)
+		const firstDocs = await handleDefaultOnlyNavigation(
+			51,
+			"https://docs.google.com/document/d/abc/edit",
+			settings,
+		);
+		assert.equal(firstDocs.action, "none");
+		assert.equal(mock.tabUpdates.length, 1);
+
+		// 3. User switches Docs to Account C via Google's native /document/u/2/ switcher
+		const sw = await handleDefaultOnlyNavigation(
+			51,
+			"https://docs.google.com/document/u/2/",
+			settings,
+		);
+		assert.equal(sw.action, "recorded-last-used");
+		assert.equal(sw.lastUsedKey, "docs.google.com");
+		assert.equal(sw.accountNum, 2);
+		assert.equal(sw.manualOverride, false);
+		assert.deepEqual(mock.localData.siteLastUsedAccounts["docs.google.com"], {
+			index: 2,
+			email: "account-c@example.com",
+		});
+
+		// 4. New bare Sheets tab inherits docs.google.com -> opens in Account C (index 2)
+		const newSheet = await handleDefaultOnlyNavigation(
+			52,
+			"https://docs.google.com/spreadsheets/d/xyz/edit",
+			settings,
+		);
+		assert.equal(newSheet.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[1].url,
+			"https://docs.google.com/spreadsheets/d/xyz/edit?authuser=2",
+		);
+
+		// 5. Fresh Docs tab 302'd by Google to /document/u/0/ redirects cleanly to /document/u/2/
+		const freshDocs302 = await handleDefaultOnlyNavigation(
+			53,
+			"https://docs.google.com/document/u/0/",
+			settings,
+			{ openedFromGoogleTab: false },
+		);
+		assert.equal(freshDocs302.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[2].url,
+			"https://docs.google.com/document/u/2/",
+		);
+
+		// 6. Unconfigured YouTube still uses Global Default Account B (unaffected by Docs!)
+		const yt = await handleDefaultOnlyNavigation(
+			54,
+			"https://www.youtube.com/",
+			settings,
+		);
+		assert.equal(yt.action, "redirected");
+		assert.equal(mock.tabUpdates[3].url, "https://www.youtube.com/?authuser=1");
+
+		// 7. Another fresh GCP Console tab STILL opens in Account A (unaffected by Docs!)
+		const gcp2 = await handleDefaultOnlyNavigation(
+			55,
+			"https://console.cloud.google.com/logs",
+			settings,
+		);
+		assert.equal(gcp2.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[4].url,
+			"https://console.cloud.google.com/logs?authuser=0",
+		);
+
+		// 8. User later switches Docs tab 51 back to Account A (/u/0/) -> updates Docs only
+		const swBack = await handleDefaultOnlyNavigation(
+			51,
+			"https://docs.google.com/document/u/0/",
+			settings,
+		);
+		assert.equal(swBack.action, "recorded-last-used");
+		assert.equal(swBack.accountNum, 0);
+		assert.deepEqual(mock.localData.siteLastUsedAccounts["docs.google.com"], {
+			index: 0,
+			email: "account-a@example.com",
+		});
+
+		// 9. Next fresh Docs tab opens in Account A
+		const docsNext = await handleDefaultOnlyNavigation(
+			56,
+			"https://docs.google.com/presentation/d/p1/edit",
+			settings,
+		);
+		assert.equal(docsNext.action, "redirected");
+		assert.equal(
+			mock.tabUpdates[5].url,
+			"https://docs.google.com/presentation/d/p1/edit?authuser=0",
+		);
 	});
 });

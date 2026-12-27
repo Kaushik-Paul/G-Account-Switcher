@@ -134,6 +134,50 @@ export function resolveAccountIndex({
 }
 
 /**
+ * Build a normalized `{ index, email }` record for `siteLastUsedAccounts` from
+ * an observed account index and/or email address.
+ *
+ * @param {number|null} accountNum
+ * @param {string} [accountEmail]
+ * @param {Array<{index: number, email?: string}>} [accounts]
+ * @returns {{index: number, email: string}|null}
+ */
+export function buildLastUsedRecord(
+	accountNum,
+	accountEmail = "",
+	accounts = [],
+) {
+	const normalizedEmail = normalizeEmail(accountEmail);
+
+	if (
+		Number.isInteger(accountNum) &&
+		accountNum >= 0 &&
+		accountNum <= MAX_ACCOUNT_INDEX
+	) {
+		const byIndex = findAccountByIndex(accounts, accountNum);
+		const email = normalizeEmail(byIndex?.email) || normalizedEmail;
+		return { index: accountNum, email };
+	}
+
+	if (normalizedEmail) {
+		const byEmail = findAccountByEmail(accounts, normalizedEmail);
+		if (
+			byEmail &&
+			Number.isInteger(byEmail.index) &&
+			byEmail.index >= 0 &&
+			byEmail.index <= MAX_ACCOUNT_INDEX
+		) {
+			return {
+				index: byEmail.index,
+				email: normalizeEmail(byEmail.email),
+			};
+		}
+	}
+
+	return null;
+}
+
+/**
  * Look up the effective per-site setting entry for a matched domain.
  *
  * Checks the exact `siteKey` first (e.g. `docs.google.com/document`), then
