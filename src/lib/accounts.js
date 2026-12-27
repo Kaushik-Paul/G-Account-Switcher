@@ -18,7 +18,10 @@
  * refreshes (install, cookie changes) never open tabs; they fall back to
  * the cached accounts instead.
  */
-import { reconcilePreferencesWithAccounts } from "./account-resolver.js";
+import {
+	buildLastUsedRecord,
+	reconcilePreferencesWithAccounts,
+} from "./account-resolver.js";
 import { LIST_ACCOUNTS_URL, STORAGE_KEYS } from "./constants.js";
 import { mergeAccounts, parseAccounts } from "./parse-accounts.js";
 import { getStorage, setStorage } from "./storage.js";
@@ -170,6 +173,115 @@ export async function detectAccounts({ allowTabCreation = false } = {}) {
 				/* already closed */
 			}
 		}
+	}
+}
+
+/**
+ * Injected into a Google page (all frames) to detect which Google account is
+ * currently active in the Google One Bar, even when the service stripped
+ * `?authuser=` or `/u/N/` from the URL (e.g. Docs, Sheets, Slides, Cloud).
+ *
+ * Strictly read-only, zero network requests, and self-contained (no closures).
+ */
+function detectActiveAccountInPage() {
+	const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+	let email = "";
+	let index = null;
+
+	// 1. Google One Bar widget iframe URL often carries `/u/N/` directly
+	//    (e.g. https://ogs.google.com/u/2/widget/account?...).
+	try {
+		if (location.hostname === "ogs.google.com") {
+			const m = location.pathname.match(/^\/u\/(\d+)(?=\/|$)/);
+			if (m) index = parseInt(m[1], 10);
+		}
+	} catch {}
+
+	// 2. Google One Bar account button (Docs, Sheets, Slides, Drive, Gmail,
+	//    Cloud, Cloud Console, Calendar, Search, Maps, etc.).
+	try {
+		const candidates = document.querySelectorAll(
+			'a[href*="SignOutOptions"], a[aria-label*="Google Account"], button[aria-label*="Google Account"], [role="button"][aria-label*="Google Account"]',
+		);
+		for (const el of candidates) {
+			const sources = [
+				el.getAttribute("aria-label"),
+				el.getAttribute("title"),
+				el.textContent,
+			];
+			for (const src of sources) {
+				if (!src) continue;
+				const m = src.match(EMAIL_RE);
+				if (m) {
+					email = m[0].toLowerCase();
+					break;
+				}
+			}
+			if (email) break;
+		}
+	} catch {}
+
+	// 3. Fallback: inspect authuser query param on SignOutOptions link
+	if (!email && index === null) {
+		try {
+			const signOutLink = document.querySelector('a[href*="SignOutOptions"]');
+			const href = signOutLink?.getAttribute("href");
+			if (href) {
+				const u = new URL(href, location.href);
+				const au = u.searchParams.get("authuser");
+				if (au && /^\d+$/.test(au)) {
+					index = parseInt(au, 10);
+				} else if (au && EMAIL_RE.test(au)) {
+					email = au.match(EMAIL_RE)[0].toLowerCase();
+				}
+			}
+		} catch {}
+	}
+
+	if (!email && index === null) return null;
+	return { email, index };
+}
+
+/**
+ * Inspect a loaded Google tab to determine its active Google account record
+ * (`{ index, email }`). Returns null if undetectable or inaccessible.
+ *
+ * @param {number} tabId
+ * @param {Array<{index: number, email?: string}>} [accounts]
+ * @returns {Promise<{index: number, email: string}|null>}
+ */
+export async function detectActiveTabAccount(tabId, accounts = []) {
+	if (!tabId || !chrome.scripting?.executeScript) return null;
+	try {
+		const results = await chrome.scripting.executeScript({
+			target: { tabId, allFrames: true },
+			func: detectActiveAccountInPage,
+		});
+		if (!Array.isArray(results)) return null;
+
+		let foundEmail = "";
+		let foundIndex = null;
+
+		for (const frame of results) {
+			const res = frame?.result;
+			if (!res) continue;
+			if (!foundEmail && res.email) foundEmail = res.email;
+			if (foundIndex === null && Number.isInteger(res.index)) {
+				foundIndex = res.index;
+			}
+		}
+
+		// Prefer resolving by email when present (immune to index reordering)
+		if (foundEmail) {
+			const byEmail = buildLastUsedRecord(null, foundEmail, accounts);
+			if (byEmail) return byEmail;
+		}
+		if (foundIndex !== null) {
+			return buildLastUsedRecord(foundIndex, foundEmail, accounts);
+		}
+		return null;
+	} catch {
+		return null;
 	}
 }
 
