@@ -18,10 +18,12 @@
 const SESSION_KEY = "tabSyncedStates";
 const CONTEXT_SESSION_KEY = "tabContextStates";
 const AUTH_FLOW_SESSION_KEY = "tabAuthFlows";
+const LAST_SITE_SESSION_KEY = "tabLastSites";
 
 const states = new Map();
 const contextStates = new Map();
 const authFlows = new Map();
+const lastSites = new Map();
 let loading = null;
 // Bumped by clearTabState() so a storage read that was already in flight
 // when the tracker was cleared cannot merge its stale snapshot back in.
@@ -64,6 +66,10 @@ function persistAuthFlows() {
 	persistKey(AUTH_FLOW_SESSION_KEY, authFlows);
 }
 
+function persistLastSites() {
+	persistKey(LAST_SITE_SESSION_KEY, lastSites);
+}
+
 function trackingKey(tabId, siteKey) {
 	return `${tabId}:${siteKey}`;
 }
@@ -81,11 +87,13 @@ export function loadTabState() {
 		if (!area) return;
 		const startedAt = generation;
 		try {
-			const [syncedRes, contextRes, authFlowRes] = await Promise.all([
-				area.get(SESSION_KEY),
-				area.get(CONTEXT_SESSION_KEY),
-				area.get(AUTH_FLOW_SESSION_KEY),
-			]);
+			const [syncedRes, contextRes, authFlowRes, lastSiteRes] =
+				await Promise.all([
+					area.get(SESSION_KEY),
+					area.get(CONTEXT_SESSION_KEY),
+					area.get(AUTH_FLOW_SESSION_KEY),
+					area.get(LAST_SITE_SESSION_KEY),
+				]);
 			if (startedAt !== generation) return; // cleared while we were reading
 
 			const storedSynced = syncedRes?.[SESSION_KEY] ?? {};
@@ -101,6 +109,11 @@ export function loadTabState() {
 			const storedAuthFlows = authFlowRes?.[AUTH_FLOW_SESSION_KEY] ?? {};
 			for (const [key, value] of Object.entries(storedAuthFlows)) {
 				if (!authFlows.has(key)) authFlows.set(key, value);
+			}
+
+			const storedLastSites = lastSiteRes?.[LAST_SITE_SESSION_KEY] ?? {};
+			for (const [key, value] of Object.entries(storedLastSites)) {
+				if (!lastSites.has(key)) lastSites.set(key, value);
 			}
 		} catch (error) {
 			console.warn("[G-Account Switcher] Could not load tab state:", error);
@@ -265,6 +278,34 @@ export function clearTabAuthFlow(tabId) {
 	}
 }
 
+/**
+ * Record the most recent Google service `siteKey` visited in a tab (even for
+ * unconfigured services like Google Search) so cross-service navigations can
+ * distinguish incoming Search `?authuser=N` links from same-service switches.
+ * Call `loadTabState()` first.
+ *
+ * @param {number} tabId
+ * @param {string} siteKey
+ */
+export function setTabLastSite(tabId, siteKey) {
+	if (!siteKey) return;
+	const k = String(tabId);
+	if (lastSites.get(k) === siteKey) return;
+	lastSites.set(k, siteKey);
+	persistLastSites();
+}
+
+/**
+ * Read the most recent Google service `siteKey` visited in a tab.
+ * Call `loadTabState()` first.
+ *
+ * @param {number} tabId
+ * @returns {string|null}
+ */
+export function getTabLastSite(tabId) {
+	return lastSites.get(String(tabId)) ?? null;
+}
+
 // ─── Global & Per-Tab Cleanup ───
 
 /**
@@ -278,12 +319,15 @@ export function clearTabState() {
 	loading = Promise.resolve();
 	const hadContexts = contextStates.size > 0;
 	const hadAuthFlows = authFlows.size > 0;
+	const hadLastSites = lastSites.size > 0;
 	states.clear();
 	contextStates.clear();
 	authFlows.clear();
+	lastSites.clear();
 	persist();
 	if (hadContexts) persistContexts();
 	if (hadAuthFlows) persistAuthFlows();
+	if (hadLastSites) persistLastSites();
 }
 
 /**
@@ -316,6 +360,10 @@ export async function cleanupTabState(tabId) {
 	if (authFlows.delete(String(tabId))) {
 		persistAuthFlows();
 	}
+
+	if (lastSites.delete(String(tabId))) {
+		persistLastSites();
+	}
 }
 
 /**
@@ -326,6 +374,7 @@ export function _resetForTests() {
 	states.clear();
 	contextStates.clear();
 	authFlows.clear();
+	lastSites.clear();
 	loading = null;
 	generation = 0;
 }

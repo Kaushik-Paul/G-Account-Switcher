@@ -31,10 +31,12 @@ import {
 	clearTabAuthFlow,
 	forgetTabSiteContext,
 	getTabAuthFlow,
+	getTabLastSite,
 	getTabSiteContext,
 	getTabSiteContexts,
 	loadTabState,
 	markTabAuthFlow,
+	setTabLastSite,
 	setTabSiteContext,
 } from "./tab-state.js";
 
@@ -79,6 +81,50 @@ function extractPrefixedPathAccount(parsed, domain) {
 	const after = parsed.pathname.slice(domain.pathPrefix.length);
 	const match = after.match(/^\/u\/(\d+)(?=\/|$)/);
 	return match ? parseInt(match[1], 10) : null;
+}
+
+/**
+ * True when `sourceSiteKey` belongs to the same Google service (or same
+ * host-level setting group, e.g. `docs.google.com/*` under `docs.google.com`)
+ * as `targetSiteKey`.
+ *
+ * @param {string|null} sourceSiteKey
+ * @param {string} targetSiteKey
+ * @param {string} [targetSettingKey]
+ * @returns {boolean}
+ */
+function isSameConfiguredService(
+	sourceSiteKey,
+	targetSiteKey,
+	targetSettingKey = targetSiteKey,
+) {
+	if (!sourceSiteKey) return false;
+	if (sourceSiteKey === targetSiteKey) return true;
+	if (
+		targetSettingKey &&
+		!targetSettingKey.includes("/") &&
+		(sourceSiteKey === targetSettingKey ||
+			sourceSiteKey.startsWith(`${targetSettingKey}/`))
+	) {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Resolve a Google/YouTube URL to its `siteKey` (using generic Google fallback
+ * so even unconfigured hosts like `www.google.com` or `colab.research.google.com`
+ * can be identified as opener/source services).
+ *
+ * @param {string} url
+ * @returns {string|null}
+ */
+export function getGoogleSiteKeyFromUrl(url) {
+	if (!url) return null;
+	const match = resolveDefaultOnlyDomain(url, {
+		allowGenericGoogleFallback: true,
+	});
+	return match ? getSiteKey(match.domain) : null;
 }
 
 /**
@@ -260,7 +306,8 @@ export function isExplicitAccountSwitchUrl(url, domain) {
 		SERVICE_AUTH_PATH_RE.test(parsed.pathname) ||
 		MAIL_LOGOUT_PATH_RE.test(parsed.pathname) ||
 		parsed.searchParams.get("action_handle_signin") === "true" ||
-		parsed.searchParams.has("pageid")
+		parsed.searchParams.has("pageid") ||
+		parsed.searchParams.has("pageId")
 	) {
 		const rawAuthuser = parsed.searchParams.get("authuser");
 		const authuserNum =
@@ -452,7 +499,7 @@ export async function handleDefaultOnlyNavigation(
 	tabId,
 	url,
 	settings,
-	{ now = Date.now(), openedFromGoogleTab = false } = {},
+	{ now = Date.now(), openedFromGoogleTab = false, openerSiteKey = null } = {},
 ) {
 	let parsed;
 	try {
@@ -474,7 +521,7 @@ export async function handleDefaultOnlyNavigation(
 		const contexts = getTabSiteContexts(tabId).sort(
 			(a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
 		);
-		const fromSiteKey = contexts[0]?.siteKey ?? null;
+		const fromSiteKey = contexts[0]?.siteKey ?? getTabLastSite(tabId);
 		const authAccount = extractAuthFlowAccount(parsed);
 		markTabAuthFlow(tabId, fromSiteKey, now, authAccount);
 		return { action: "preserved-auth-flow", fromSiteKey };
@@ -485,6 +532,14 @@ export async function handleDefaultOnlyNavigation(
 		siteSettings: settings?.siteSettings,
 	});
 	if (!match) {
+		// Record generic Google hosts (e.g. www.google.com Search when Global
+		// Default is off) so clicking outbound search results into a configured
+		// site is still recognized as a cross-service navigation.
+		const genericSiteKey = getGoogleSiteKeyFromUrl(url);
+		if (genericSiteKey) {
+			setTabLastSite(tabId, genericSiteKey);
+			return { action: "none", siteKey: genericSiteKey };
+		}
 		// Tab navigated away from Google services — clean up its context state
 		await cleanupTabState(tabId);
 		return { action: "cleaned" };
@@ -492,6 +547,8 @@ export async function handleDefaultOnlyNavigation(
 
 	const { domain } = match;
 	const siteKey = getSiteKey(domain);
+	const previousSiteKey = getTabLastSite(tabId);
+	setTabLastSite(tabId, siteKey);
 
 	// Clean up contexts from any previous Google service in this tab
 	cleanupOtherSitesForTab(tabId, siteKey);
@@ -505,6 +562,7 @@ export async function handleDefaultOnlyNavigation(
 	const siteEntry = getSiteSettingEntry(domain, settings?.siteSettings);
 	const isLastUsedSite = siteEntry?.value === SITE_LAST_USED;
 	const lastUsedKey = isLastUsedSite ? siteEntry.key : null;
+	const settingKey = siteEntry?.key ?? siteKey;
 
 	const target = resolvePreferredAccount(domain, settings);
 	if (!target && !isLastUsedSite) {
@@ -515,11 +573,15 @@ export async function handleDefaultOnlyNavigation(
 	const explicitCheck = isExplicitAccountSwitchUrl(url, domain);
 
 	// 1. Explicit account URL or native switcher/auth endpoint.
-	//    Exception: on a brand-new tab NOT opened from another Google tab,
-	//    Google's servers frequently 302-redirect bare path-based URLs
-	//    (mail.google.com/, one.google.com/, drive.google.com/, docs.google.com/document/...)
-	//    directly to /u/0/ before tabs.onUpdated fires. Treat that first /u/0/
-	//    hit as an uninitialized entry and redirect once to the preferred account.
+	//    Exceptions:
+	//    (a) Fresh-tab `/u/0/` server 302 on path-based URLs when not opened
+	//        from another Google tab.
+	//    (b) Cross-service navigation from another Google site (e.g. Google
+	//        Search appending its own `?authuser=1` onto a `cloud.google.com` or
+	//        `console.cloud.google.com` search result link): entering a site
+	//        with its own per-site preference (fixed or Last Used) from a
+	//        DIFFERENT Google service must apply that site's preference rather
+	//        than letting Google Search's `authuser=` override or clobber it.
 	const isFreshDefaultServerRedirect =
 		target !== null &&
 		!existing?.initialized &&
@@ -529,7 +591,29 @@ export async function handleDefaultOnlyNavigation(
 		explicitCheck.accountNum === 0 &&
 		target.accountNum !== 0;
 
-	if (explicitCheck.explicit && !isFreshDefaultServerRedirect) {
+	const cameFromDifferentService = Boolean(
+		(previousSiteKey &&
+			!isSameConfiguredService(previousSiteKey, siteKey, settingKey)) ||
+			(!existing?.initialized &&
+				openerSiteKey &&
+				!isSameConfiguredService(openerSiteKey, siteKey, settingKey)),
+	);
+
+	const isCrossServiceIncomingAccount =
+		target !== null &&
+		(target.source === "site" || target.source === "site-last-used") &&
+		!existing?.initialized &&
+		!isFreshAuthReturn &&
+		cameFromDifferentService &&
+		explicitCheck.explicit &&
+		explicitCheck.reason !== "service-auth-switch" &&
+		explicitCheck.accountNum !== target.accountNum;
+
+	if (
+		explicitCheck.explicit &&
+		!isFreshDefaultServerRedirect &&
+		!isCrossServiceIncomingAccount
+	) {
 		// If this navigation is the completion of our own initial redirect,
 		// clear redirectInProgress without marking it as a manual override.
 		if (
@@ -730,8 +814,11 @@ export async function handleDefaultOnlyNavigation(
 		return { action: "none", siteKey };
 	}
 
-	// 5. Fresh bare navigation to a configured service → apply preferred account once
-	const newUrl = buildDefaultOnlyTargetUrl(url, match, target.accountNum);
+	// 5. Fresh bare navigation (or cross-service link carrying another service's
+	//    authuser=) to a configured service → apply preferred account once
+	const newUrl = buildDefaultOnlyTargetUrl(url, match, target.accountNum, {
+		force: isCrossServiceIncomingAccount,
+	});
 	if (!newUrl || newUrl === url) {
 		setTabSiteContext(tabId, siteKey, {
 			preferredAccount: target.accountNum,
@@ -881,7 +968,7 @@ export async function recordLastUsedFromPendingUrl(
 	tabId,
 	url,
 	settings,
-	{ openedFromGoogleTab = false, now = Date.now() } = {},
+	{ openedFromGoogleTab = false, openerSiteKey = null, now = Date.now() } = {},
 ) {
 	if (!url || !settings?.siteSettings) return { recorded: false };
 
@@ -892,8 +979,19 @@ export async function recordLastUsedFromPendingUrl(
 	if (!match) return { recorded: false };
 
 	const { domain } = match;
+	const siteKey = getSiteKey(domain);
 	const siteEntry = getSiteSettingEntry(domain, settings.siteSettings);
 	if (siteEntry?.value !== SITE_LAST_USED) return { recorded: false };
+
+	// Never let an outbound link opened from a DIFFERENT Google service (e.g.
+	// Google Search attaching `?authuser=1` to a `cloud.google.com` result)
+	// overwrite this site's remembered Last Used account.
+	if (
+		openerSiteKey &&
+		!isSameConfiguredService(openerSiteKey, siteKey, siteEntry.key)
+	) {
+		return { recorded: false };
+	}
 
 	const explicitCheck = isExplicitAccountSwitchUrl(url, domain);
 	if (!explicitCheck.explicit) return { recorded: false };
@@ -934,7 +1032,6 @@ export async function recordLastUsedFromPendingUrl(
 		);
 	}
 
-	const siteKey = getSiteKey(domain);
 	setTabSiteContext(tabId, siteKey, {
 		preferredAccount: record.index,
 		activeAccount: record.index,
@@ -1055,6 +1152,11 @@ export async function restoreDefaultOnlyTabStates(settings) {
 
 		for (const tab of tabs) {
 			if (!tab.url || !tab.id) continue;
+
+			const genericSiteKey = getGoogleSiteKeyFromUrl(tab.url);
+			if (genericSiteKey) {
+				setTabLastSite(tab.id, genericSiteKey);
+			}
 
 			const match = resolveDefaultOnlyDomain(tab.url, {
 				allowGenericGoogleFallback: Boolean(settings?.globalAccountEnabled),
