@@ -80,6 +80,7 @@ let currentTab = null;
 let currentTabContext = null;
 
 const SITE_DISPLAY_HINTS = {
+	"cloud.google.com": "Google Cloud",
 	"console.cloud.google.com": "Google Cloud Console",
 	"docs.google.com": "All Google Docs apps",
 	"docs.google.com/document": "Docs only",
@@ -243,11 +244,14 @@ function getShortLabel(account) {
 
 /**
  * Find the matching domain config for the current tab's URL.
- * The popup also treats gmail.com as Gmail.
+ * Supports gmail.com and any non-excluded Google/YouTube host.
  */
 function findCurrentSiteDomain(url) {
 	if (!url) return null;
-	return resolveDefaultOnlyDomain(url)?.domain ?? null;
+	return (
+		resolveDefaultOnlyDomain(url, { allowGenericGoogleFallback: true })
+			?.domain ?? null
+	);
 }
 
 /**
@@ -489,15 +493,28 @@ async function handleCurrentSiteSelection(accountIndex) {
 		siteSettings[key] = SITE_LAST_USED;
 		delete siteAccountEmails[key];
 
-		// Seed from current tab URL or tab context if an account is already active
+		// Seed from current tab URL, tab context, or active page Google One Bar
 		const explicit = isExplicitAccountSwitchUrl(currentTab.url, domain);
 		const seedNum =
 			explicit.accountNum ?? currentTabContext?.context?.activeAccount ?? null;
-		const seedRecord = buildLastUsedRecord(
+		let seedRecord = buildLastUsedRecord(
 			seedNum,
 			explicit.accountEmail,
 			currentSettings.accounts,
 		);
+		if (!seedRecord && currentTab.id) {
+			try {
+				const detected = await chrome.runtime.sendMessage({
+					type: "detectTabAccount",
+					tabId: currentTab.id,
+				});
+				if (detected?.success && detected.record) {
+					seedRecord = detected.record;
+				}
+			} catch {
+				/* best-effort */
+			}
+		}
 		if (seedRecord) {
 			siteLastUsedAccounts[key] = seedRecord;
 		}
