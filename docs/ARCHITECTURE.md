@@ -101,7 +101,7 @@ The tracker is keyed by `getSiteKey(domain)` combined with `tabId` to prevent co
 - **Tab context in `chrome.storage.session`:** `tab-state.js` stores `tabContextStates` (`tabId:siteKey` → `{ preferredAccount, activeAccount, initialized, manualOverride, redirectInProgress, updatedAt }`) and `tabAuthFlows` (`tabId` → `{ fromSiteKey, startedAt }`) so manual overrides survive MV3 service worker suspension and clear cleanly on browser restart.
 - **Explicit switches & auth bounces:** Explicit `/u/N/`, `authuser=...`, service switcher/logout endpoints, and round-trips through `accounts.google.com` / `accounts.youtube.com` are respected and marked `manualOverride: true` (when differing from the preferred account) without modifying saved preferences.
 - **Lifecycle cleanup:** State is cleaned when a tab closes (`tabs.onRemoved`), navigates away from Google services, switches to a different Google service, or when settings/accounts change.
-- **Email-backed resolution:** `account-resolver.js` resolves preferences dynamically by normalized email (`siteAccountEmails`, `defaultAccountEmail`) against detected `accounts`, automatically remaps indices when Google reorders accounts, and skips redirection if the preferred account is currently signed out.
+- **Email-backed resolution & per-site Last Used:** `account-resolver.js` resolves preferences dynamically by normalized email (`siteAccountEmails`, `defaultAccountEmail`, `siteLastUsedAccounts`) against detected `accounts`, automatically remaps indices when Google reorders accounts, and skips redirection if the preferred account is currently signed out. Sites configured with `SITE_LAST_USED` (`-2`) record explicit account switches strictly for that site key in `chrome.storage.local` (`siteLastUsedAccounts`) and apply that remembered account to future bare visits without affecting other sites or DNR rules.
 
 ## Rule Priorities
 
@@ -144,4 +144,4 @@ setting) and are told apart by `pathPrefix` or `queryMatch`.
 - `docs.google.com/forms` — Google Forms (uses `?authuser=X`, stored as `docs.google.com/forms`)
 - `docs.google.com/drawings` — Google Drawings (uses `?authuser=X`, stored as `docs.google.com/drawings`)
 
-All Docs suite services strip the `authuser` parameter after reading it, so they rely on the per-tab sync tracker (like YouTube and Play Store).
+All Docs suite services strip the `authuser` parameter after reading it, so they rely on the per-tab sync tracker (like YouTube and Play Store). Setting `docs.google.com` applies to all Docs sub-services via host-level fallback (`getSiteSettingEntry`) unless a more specific sub-service (such as `docs.google.com/spreadsheets`) has its own setting.
