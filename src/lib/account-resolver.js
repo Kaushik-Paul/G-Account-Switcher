@@ -7,7 +7,12 @@
  * Keeping an optional email mapping lets preferences follow the intended
  * account and avoids redirecting to an unrelated or signed-out account.
  */
-import { getSiteKey, MAX_ACCOUNT_INDEX, SITE_DISABLED } from "./constants.js";
+import {
+	getSiteKey,
+	MAX_ACCOUNT_INDEX,
+	SITE_DISABLED,
+	SITE_LAST_USED,
+} from "./constants.js";
 
 /**
  * Normalize an email address for case-insensitive matching.
@@ -129,37 +134,87 @@ export function resolveAccountIndex({
 }
 
 /**
+ * Look up the effective per-site setting entry for a matched domain.
+ *
+ * Checks the exact `siteKey` first (e.g. `docs.google.com/document`), then
+ * falls back to the host-level key (e.g. `docs.google.com`) when the domain
+ * uses a sub-service `siteKey`. That lets a single `docs.google.com` setting
+ * cover all Docs suite apps while still allowing per-app overrides.
+ *
+ * @param {Object} domain - A GOOGLE_DOMAINS entry
+ * @param {Object} siteSettings
+ * @returns {{key: string, value: number, inherited: boolean}|null}
+ */
+export function getSiteSettingEntry(domain, siteSettings) {
+	if (!domain || !siteSettings) return null;
+	const exactKey = getSiteKey(domain);
+	if (exactKey in siteSettings) {
+		return { key: exactKey, value: siteSettings[exactKey], inherited: false };
+	}
+	if (domain.host && domain.host !== exactKey && domain.host in siteSettings) {
+		return {
+			key: domain.host,
+			value: siteSettings[domain.host],
+			inherited: true,
+		};
+	}
+	return null;
+}
+
+/**
  * Resolve the preferred account for a matched GOOGLE_DOMAINS entry.
  *
  * Returns null if the site is disabled, unconfigured (with global default off),
- * or its preferred account is currently signed out / unavailable.
+ * configured as `SITE_LAST_USED` without a recorded account yet, or its
+ * preferred account is currently signed out / unavailable.
  *
  * @param {Object} domain - A GOOGLE_DOMAINS entry
  * @param {Object} settings - Extension settings snapshot
- * @returns {{key: string, accountNum: number, email: string, source: "site"|"global", resolvedBy: "email"|"index"}|null}
+ * @returns {{key: string, accountNum: number, email: string, source: "site"|"site-last-used"|"global", resolvedBy: "email"|"index"}|null}
  */
 export function resolvePreferredAccount(domain, settings) {
 	if (!domain || !settings) return null;
 
 	const siteSettings = settings.siteSettings || {};
 	const siteAccountEmails = settings.siteAccountEmails || {};
+	const siteLastUsedAccounts = settings.siteLastUsedAccounts || {};
 	const accounts = settings.accounts || [];
 	const key = getSiteKey(domain);
-	const hasSiteSetting = key in siteSettings;
+	const siteEntry = getSiteSettingEntry(domain, siteSettings);
 
-	if (hasSiteSetting) {
-		const siteValue = siteSettings[key];
+	if (siteEntry) {
+		const { key: settingKey, value: siteValue } = siteEntry;
 		if (siteValue === SITE_DISABLED) return null;
+
+		if (siteValue === SITE_LAST_USED) {
+			const lastUsed = siteLastUsedAccounts[settingKey];
+			if (!lastUsed || typeof lastUsed !== "object") return null;
+
+			const resolved = resolveAccountIndex({
+				configuredIndex: lastUsed.index,
+				configuredEmail: lastUsed.email,
+				accounts,
+			});
+			if (!resolved.available) return null;
+
+			return {
+				key: settingKey,
+				accountNum: resolved.accountNum,
+				email: resolved.email,
+				source: "site-last-used",
+				resolvedBy: resolved.resolvedBy,
+			};
+		}
 
 		const resolved = resolveAccountIndex({
 			configuredIndex: siteValue,
-			configuredEmail: siteAccountEmails[key],
+			configuredEmail: siteAccountEmails[settingKey],
 			accounts,
 		});
 		if (!resolved.available) return null;
 
 		return {
-			key,
+			key: settingKey,
 			accountNum: resolved.accountNum,
 			email: resolved.email,
 			source: "site",
@@ -203,6 +258,10 @@ export function resolvePreferredAccount(domain, settings) {
 export function reconcilePreferencesWithAccounts(settings, detectedAccounts) {
 	const siteSettings = { ...(settings?.siteSettings || {}) };
 	const siteAccountEmails = { ...(settings?.siteAccountEmails || {}) };
+	const siteLastUsedAccounts = {};
+	for (const [k, v] of Object.entries(settings?.siteLastUsedAccounts || {})) {
+		siteLastUsedAccounts[k] = v && typeof v === "object" ? { ...v } : v;
+	}
 	let defaultAccount = settings?.defaultAccount ?? 0;
 	let defaultAccountEmail = normalizeEmail(settings?.defaultAccountEmail);
 	const globalAccountEnabled = Boolean(settings?.globalAccountEnabled);
@@ -217,6 +276,7 @@ export function reconcilePreferencesWithAccounts(settings, detectedAccounts) {
 			updates: {
 				siteSettings,
 				siteAccountEmails,
+				siteLastUsedAccounts,
 				defaultAccount,
 				defaultAccountEmail,
 			},
@@ -226,7 +286,7 @@ export function reconcilePreferencesWithAccounts(settings, detectedAccounts) {
 	}
 
 	for (const [key, index] of Object.entries(siteSettings)) {
-		if (index === SITE_DISABLED) continue;
+		if (index === SITE_DISABLED || index === SITE_LAST_USED) continue;
 
 		const storedEmail = normalizeEmail(siteAccountEmails[key]);
 		if (storedEmail) {
@@ -251,6 +311,34 @@ export function reconcilePreferencesWithAccounts(settings, detectedAccounts) {
 				changed = true;
 			} else if (!byIndex) {
 				unavailableSiteKeys.push(key);
+			}
+		}
+	}
+
+	for (const [key, entry] of Object.entries(siteLastUsedAccounts)) {
+		if (!entry || typeof entry !== "object") continue;
+
+		const storedEmail = normalizeEmail(entry.email);
+		if (storedEmail) {
+			const matched = findAccountByEmail(detectedAccounts, storedEmail);
+			if (matched) {
+				if (matched.index !== entry.index || entry.email !== storedEmail) {
+					siteLastUsedAccounts[key] = {
+						index: matched.index,
+						email: storedEmail,
+					};
+					changed = true;
+				}
+			}
+		} else if (Number.isInteger(entry.index)) {
+			const byIndex = findAccountByIndex(detectedAccounts, entry.index);
+			const detectedEmail = normalizeEmail(byIndex?.email);
+			if (detectedEmail) {
+				siteLastUsedAccounts[key] = {
+					index: entry.index,
+					email: detectedEmail,
+				};
+				changed = true;
 			}
 		}
 	}
@@ -284,6 +372,7 @@ export function reconcilePreferencesWithAccounts(settings, detectedAccounts) {
 		updates: {
 			siteSettings,
 			siteAccountEmails,
+			siteLastUsedAccounts,
 			defaultAccount,
 			defaultAccountEmail,
 		},

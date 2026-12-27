@@ -34,7 +34,10 @@ describe("storage helpers", () => {
 	});
 
 	it("prefer stored values over defaults", async () => {
-		await setStorage({ mode: "passive", siteSettings: { "mail.google.com": 2 } });
+		await setStorage({
+			mode: "passive",
+			siteSettings: { "mail.google.com": 2 },
+		});
 		const result = await getStorage(["mode", "siteSettings"]);
 		assert.equal(result.mode, "passive");
 		assert.deepEqual(result.siteSettings, { "mail.google.com": 2 });
@@ -55,6 +58,7 @@ describe("storage helpers", () => {
 			"accounts",
 			"siteSettings",
 			"siteAccountEmails",
+			"siteLastUsedAccounts",
 		]) {
 			assert.ok(key in all, key);
 		}
@@ -94,7 +98,10 @@ describe("removeLegacySyncData", () => {
 	});
 
 	it("leaves local storage untouched", async () => {
-		await setStorage({ mode: "passive", siteSettings: { "mail.google.com": 3 } });
+		await setStorage({
+			mode: "passive",
+			siteSettings: { "mail.google.com": 3 },
+		});
 		mock.syncData.mode = "proactive";
 		await removeLegacySyncData();
 		assert.equal(mock.localData.mode, "passive");

@@ -73,8 +73,14 @@ describe("findMatchingDomain", () => {
 		["https://www.google.com/search?udm=50&q=x", "www.google.com/aimode"],
 		["https://www.google.com/search?udm=5", "www.google.com"],
 		["https://docs.google.com/document/d/abc/edit", "docs.google.com/document"],
-		["https://docs.google.com/spreadsheets/d/abc", "docs.google.com/spreadsheets"],
-		["https://docs.google.com/presentation/d/abc", "docs.google.com/presentation"],
+		[
+			"https://docs.google.com/spreadsheets/d/abc",
+			"docs.google.com/spreadsheets",
+		],
+		[
+			"https://docs.google.com/presentation/d/abc",
+			"docs.google.com/presentation",
+		],
 		["https://docs.google.com/forms/d/e/abc/viewform", "docs.google.com/forms"],
 		["https://docs.google.com/drawings/d/abc", "docs.google.com/drawings"],
 		["https://docs.google.com/", "docs.google.com"],
@@ -98,21 +104,43 @@ describe("findMatchingDomain", () => {
 	}
 
 	it("picks the right entry type where a host has several", () => {
-		assert.equal(findMatchingDomain("https://drive.google.com/drive/x").type, "path");
-		assert.equal(findMatchingDomain("https://drive.google.com/file/d/x").type, "query");
-		assert.equal(findMatchingDomain("https://meet.google.com/meet/x").type, "query");
+		assert.equal(
+			findMatchingDomain("https://drive.google.com/drive/x").type,
+			"path",
+		);
+		assert.equal(
+			findMatchingDomain("https://drive.google.com/file/d/x").type,
+			"query",
+		);
+		assert.equal(
+			findMatchingDomain("https://meet.google.com/meet/x").type,
+			"query",
+		);
 		assert.equal(findMatchingDomain("https://meet.google.com/").type, "query");
-		assert.equal(findMatchingDomain("https://aistudio.google.com/").type, "path");
+		assert.equal(
+			findMatchingDomain("https://aistudio.google.com/").type,
+			"path",
+		);
+		assert.equal(
+			findMatchingDomain("https://console.cloud.google.com/").type,
+			"query",
+		);
 	});
 
 	it("does not treat a longer path word as a prefix match", () => {
 		assert.equal(siteKeyOf("https://www.google.com/mapsfoo"), "www.google.com");
 		// ...and has no catch-all fallback where none is configured
-		assert.equal(siteKeyOf("https://search.google.com/search-consolefoo"), null);
+		assert.equal(
+			siteKeyOf("https://search.google.com/search-consolefoo"),
+			null,
+		);
 	});
 
 	it("ignores excluded and unknown hosts", () => {
-		assert.equal(findMatchingDomain("https://accounts.google.com/signin"), null);
+		assert.equal(
+			findMatchingDomain("https://accounts.google.com/signin"),
+			null,
+		);
 		assert.equal(findMatchingDomain("https://music.youtube.com/"), null);
 		assert.equal(findMatchingDomain("https://example.com/"), null);
 		assert.equal(findMatchingDomain("https://google.com.evil.example/"), null);
@@ -125,8 +153,14 @@ describe("findMatchingDomain", () => {
 
 	it("resolves gmail.com to Gmail only when asked", () => {
 		assert.equal(findMatchingDomain("https://gmail.com/"), null);
-		assert.equal(siteKeyOf("https://gmail.com/", { resolveGmailAlias: true }), "mail.google.com");
-		assert.equal(siteKeyOf("https://www.gmail.com/", { resolveGmailAlias: true }), "mail.google.com");
+		assert.equal(
+			siteKeyOf("https://gmail.com/", { resolveGmailAlias: true }),
+			"mail.google.com",
+		);
+		assert.equal(
+			siteKeyOf("https://www.gmail.com/", { resolveGmailAlias: true }),
+			"mail.google.com",
+		);
 	});
 
 	it("can reach every configured entry (none is shadowed by another)", () => {

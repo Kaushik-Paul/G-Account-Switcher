@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	getSiteSettingEntry,
 	reconcilePreferencesWithAccounts,
 	resolveAccountIndex,
 	resolvePreferredAccount,
 } from "../src/lib/account-resolver.js";
-import { SITE_DISABLED } from "../src/lib/constants.js";
+import { SITE_DISABLED, SITE_LAST_USED } from "../src/lib/constants.js";
 import { findMatchingDomain } from "../src/lib/domains.js";
 
 const ytDomain = () => findMatchingDomain("https://www.youtube.com/watch?v=1");
 const oneDomain = () => findMatchingDomain("https://one.google.com/");
+const docsDocDomain = () =>
+	findMatchingDomain("https://docs.google.com/document/d/abc/edit");
+const docsSheetDomain = () =>
+	findMatchingDomain("https://docs.google.com/spreadsheets/d/xyz/edit");
 
 describe("resolveAccountIndex", () => {
 	const accounts = [
@@ -143,6 +148,82 @@ describe("resolvePreferredAccount", () => {
 			resolvedBy: "email",
 		});
 	});
+
+	it("inherits host-level site setting for sub-service domains unless overridden", () => {
+		const settings = {
+			siteSettings: {
+				"docs.google.com": 1,
+				"docs.google.com/spreadsheets": 0,
+			},
+			siteAccountEmails: {
+				"docs.google.com": "account-b@example.com",
+				"docs.google.com/spreadsheets": "account-a@example.com",
+			},
+			defaultAccount: 0,
+			globalAccountEnabled: false,
+			accounts,
+		};
+
+		assert.deepEqual(
+			getSiteSettingEntry(docsDocDomain(), settings.siteSettings),
+			{ key: "docs.google.com", value: 1, inherited: true },
+		);
+		assert.deepEqual(
+			getSiteSettingEntry(docsSheetDomain(), settings.siteSettings),
+			{ key: "docs.google.com/spreadsheets", value: 0, inherited: false },
+		);
+
+		assert.deepEqual(resolvePreferredAccount(docsDocDomain(), settings), {
+			key: "docs.google.com",
+			accountNum: 1,
+			email: "account-b@example.com",
+			source: "site",
+			resolvedBy: "email",
+		});
+		assert.deepEqual(resolvePreferredAccount(docsSheetDomain(), settings), {
+			key: "docs.google.com/spreadsheets",
+			accountNum: 0,
+			email: "account-a@example.com",
+			source: "site",
+			resolvedBy: "email",
+		});
+	});
+
+	it("resolves SITE_LAST_USED from siteLastUsedAccounts and never falls back to global default", () => {
+		// No last-used recorded yet -> returns null even when global default is on
+		const unset = resolvePreferredAccount(docsDocDomain(), {
+			siteSettings: { "docs.google.com": SITE_LAST_USED },
+			siteLastUsedAccounts: {},
+			defaultAccount: 0,
+			defaultAccountEmail: "account-a@example.com",
+			globalAccountEnabled: true,
+			accounts,
+		});
+		assert.equal(unset, null);
+
+		// Recorded last-used account resolves dynamically by email after reordering
+		const reordered = [
+			{ index: 0, email: "account-b@example.com" },
+			{ index: 1, email: "account-a@example.com" },
+		];
+		const resolved = resolvePreferredAccount(docsDocDomain(), {
+			siteSettings: { "docs.google.com": SITE_LAST_USED },
+			siteLastUsedAccounts: {
+				"docs.google.com": { index: 1, email: "account-b@example.com" },
+			},
+			defaultAccount: 1,
+			defaultAccountEmail: "account-a@example.com",
+			globalAccountEnabled: true,
+			accounts: reordered,
+		});
+		assert.deepEqual(resolved, {
+			key: "docs.google.com",
+			accountNum: 0,
+			email: "account-b@example.com",
+			source: "site-last-used",
+			resolvedBy: "email",
+		});
+	});
 });
 
 describe("reconcilePreferencesWithAccounts", () => {
@@ -220,5 +301,39 @@ describe("reconcilePreferencesWithAccounts", () => {
 		);
 		assert.deepEqual(result.unavailableSiteKeys, ["www.youtube.com"]);
 		assert.equal(result.defaultUnavailable, true);
+	});
+
+	it("preserves SITE_LAST_USED and remaps siteLastUsedAccounts by email", () => {
+		const settings = {
+			siteSettings: {
+				"docs.google.com": SITE_LAST_USED,
+				"console.cloud.google.com": 0,
+			},
+			siteAccountEmails: {
+				"console.cloud.google.com": "account-a@example.com",
+			},
+			siteLastUsedAccounts: {
+				"docs.google.com": { index: 1, email: "account-b@example.com" },
+			},
+			defaultAccount: 0,
+			globalAccountEnabled: false,
+		};
+		const detected = [
+			{ index: 0, email: "account-b@example.com" },
+			{ index: 1, email: "account-a@example.com" },
+		];
+
+		const result = reconcilePreferencesWithAccounts(settings, detected);
+		assert.equal(result.changed, true);
+		assert.equal(
+			result.updates.siteSettings["docs.google.com"],
+			SITE_LAST_USED,
+		);
+		assert.equal(result.updates.siteSettings["console.cloud.google.com"], 1);
+		assert.deepEqual(result.updates.siteLastUsedAccounts["docs.google.com"], {
+			index: 0,
+			email: "account-b@example.com",
+		});
+		assert.deepEqual(result.unavailableSiteKeys, []);
 	});
 });
